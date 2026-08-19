@@ -46,6 +46,14 @@ func Run(clientVersion, path string) (*jellyfin.Client, error) {
 		configModified = true
 	}
 
+	// whether to skip playback reporting for movies/episodes that are already
+	// marked as watched, so replaying them doesn't create new playback records
+	viper.SetDefault("skip_watched_reporting", true)
+	if !viper.IsSet("skip_watched_reporting") {
+		viper.Set("skip_watched_reporting", true)
+		configModified = true
+	}
+
 	// get/set client variables
 	host := viper.GetString("host")
 	username := viper.GetString("username")

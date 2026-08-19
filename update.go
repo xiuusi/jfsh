@@ -10,6 +10,7 @@ import (
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/sj14/jellyfin-go/api"
+	"github.com/spf13/viper"
 	"github.com/xiuusi/jfsh/internal/config"
 	"github.com/xiuusi/jfsh/internal/jellyfin"
 	"github.com/xiuusi/jfsh/internal/mpv"
@@ -55,20 +56,24 @@ func (m *model) playItem() tea.Cmd {
 	if m.currentSeries != nil && jellyfin.IsSeason(*m.currentSeries) {
 		// browsing a season: play the whole episode list starting at the
 		// selected episode. The list is copied so the asynchronous playback
-		// goroutine isn't affected by later model mutations.
+		// goroutine isn't affected by later model mutations. Playback is
+		// always reported for season playlists.
 		items := make([]jellyfin.Item, len(m.items))
 		copy(items, m.items)
 		return func() tea.Msg {
-			if err := mpv.Play(client, items, idx, m.stopPlayback); err != nil {
+			if err := mpv.Play(client, items, idx, m.stopPlayback, false); err != nil {
 				return playbackStopped{err}
 			}
 			return playbackStopped{nil}
 		}
 	}
 
-	// any other view (resume, search, next up, ...): play only the selected item
+	// any other view (resume, search, next up, ...): play only the selected item.
+	// Movies and episodes already marked as watched are played without
+	// reporting playback records when skip_watched_reporting is enabled.
+	skipWatchedReporting := viper.GetBool("skip_watched_reporting")
 	return func() tea.Msg {
-		if err := mpv.Play(client, []jellyfin.Item{item}, 0, m.stopPlayback); err != nil {
+		if err := mpv.Play(client, []jellyfin.Item{item}, 0, m.stopPlayback, skipWatchedReporting); err != nil {
 			return playbackStopped{err}
 		}
 		return playbackStopped{nil}

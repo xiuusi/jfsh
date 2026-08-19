@@ -34,10 +34,25 @@ func isLastToFirstWrap(currentIndex, nextIndex, lastIndex int) bool {
 	return lastIndex > 0 && currentIndex == lastIndex && nextIndex == 0
 }
 
+// shouldSkipReporting reports whether playback of item should not be reported
+// to the Jellyfin server. When enabled, movies and episodes that are already
+// marked as watched are played without recording any playback activity, so
+// replaying them doesn't change their watched status, play count, last played
+// date, or resume position.
+func shouldSkipReporting(item jellyfin.Item, enabled bool) bool {
+	return enabled &&
+		(jellyfin.IsMovie(item) || jellyfin.IsEpisode(item)) &&
+		jellyfin.Watched(item)
+}
+
 // Play streams the given items (starting at index) to mpv and tracks playback
 // progress. If stop is closed while mpv is running, mpv is quit gracefully and
 // Play returns once playback has stopped.
-func Play(client *jellyfin.Client, items []jellyfin.Item, index int, stop <-chan struct{}) error {
+//
+// When skipWatchedReporting is true, movies and episodes that are already
+// marked as watched play normally but no playback start/progress/stop events
+// are reported to the server.
+func Play(client *jellyfin.Client, items []jellyfin.Item, index int, stop <-chan struct{}, skipWatchedReporting bool) error {
 	mpv, err := createMpv()
 	if err != nil {
 		return fmt.Errorf("failed to create mpv client: %w", err)
@@ -119,6 +134,7 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int, stop <-chan
 	lastOriginalIndex := len(items) - 1
 	finalStopReported := false
 	suppressProgress := false
+	skipReporting := false
 	skippableSegmentTypes := viper.GetStringSlice("skip_segments")
 	skippableSegments := make(map[float64]float64)
 	allSegments := make(map[float64]float64) // all segment types, for manual skip
@@ -126,12 +142,16 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int, stop <-chan
 		if finalStopReported {
 			return
 		}
+		finalStopReported = true
+		if skipReporting {
+			slog.Info("skipped playback stopped report (watched item replay)", "item", item.GetName(), "pos", pos)
+			return
+		}
 		if err := client.ReportPlaybackStopped(item, secondsToTicks(pos)); err != nil {
 			slog.Error("failed to report playback stopped", "err", err, "item", item.GetName())
 		} else {
 			slog.Info("reported playback stopped", "item", item.GetName(), "pos", pos)
 		}
-		finalStopReported = true
 	}
 
 	for mpv.scanner.Scan() {
@@ -173,6 +193,11 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int, stop <-chan
 
 				// debounced progress reporting
 				if time.Since(lastProgressUpdate) > 3*time.Second {
+					lastProgressUpdate = time.Now()
+					if skipReporting {
+						logger.Debug("skipped playback progress report (watched item replay)", "item", item.GetName(), "pos", pos)
+						continue
+					}
 					if err := client.ReportPlaybackProgress(item, secondsToTicks(pos)); err != nil {
 						logger.Error("failed to report playback progress", "err", err)
 						continue
@@ -213,6 +238,10 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int, stop <-chan
 			item = items[entryIndex]
 			currentOriginalIndex = entryIndex
 			finalStopReported = false
+			skipReporting = shouldSkipReporting(item, skipWatchedReporting)
+			if skipReporting {
+				logger.Info("watched item replay: playback will not be reported to the server", "item", item.GetName())
+			}
 			logger.Info("received", "index", entryIndex, "item", item.GetName())
 
 			// reset position tracking for the new item: the first item resumes
@@ -226,7 +255,9 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int, stop <-chan
 			}
 
 			// report playback start
-			if err := client.ReportPlaybackStart(item, secondsToTicks(pos)); err != nil {
+			if skipReporting {
+				logger.Info("skipped playback start report (watched item replay)", "item", item.GetName(), "pos", pos)
+			} else if err := client.ReportPlaybackStart(item, secondsToTicks(pos)); err != nil {
 				logger.Error("failed to report playback progress", "err", err)
 			} else {
 				logger.Info("reported playback start", "item", item.GetName(), "pos", pos)

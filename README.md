@@ -134,12 +134,20 @@ host: http://localhost:8096
 username: me
 password: hunter2
 device: mycomputer # Device name to report to jellyfin (default: hostname)
+skip_watched_reporting: true # Don't report playback records when replaying watched movies/episodes (default: true)
 skip_segments: # Segments to automatically skip (default: [])
   - Recap
   - Preview
   - Intro
   - Outro
 ```
+
+All of these values can also be edited from within the TUI by pressing `c`
+to open the settings screen.
+
+### Replaying watched items
+
+By default, when a movie or episode that is already marked as watched is played again, jfsh does not report playback start, progress, or stop to Jellyfin, so the server's watched status, play count, last played date, and resume position are not changed by the replay; the video itself still plays normally. Set `skip_watched_reporting` to `false` in the configuration file to restore the previous behavior. This rule only applies to single movies/episodes played directly from a list, not to episode playlists started from a season.
 
 ### Segment skipping
 

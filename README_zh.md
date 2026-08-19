@@ -132,12 +132,19 @@ host: http://localhost:8096
 username: me
 password: hunter2
 device: mycomputer # 上报给 Jellyfin 的设备名称（默认：主机名）
+skip_watched_reporting: true # 已看完的电影/单集重播时不上报播放记录（默认：true）
 skip_segments: # 自动跳过的片段类型（默认：[]）
   - Recap
   - Preview
   - Intro
   - Outro
 ```
+
+以上所有配置项都可以在 TUI 内按 `c` 打开设置界面直接编辑。
+
+### 重播已看完的条目
+
+默认情况下，已标记为“已观看”的电影或单集再次播放时，jfsh 不会向 Jellyfin 上报播放开始、进度和停止记录，因此服务器上的观看状态、播放次数、最后播放时间和续播位置都不会因重播而改变；视频本身仍会正常播放。如需恢复原来的记录行为，可在配置文件中将 `skip_watched_reporting` 设为 `false`。该规则仅作用于从列表直接播放的单个电影/单集，不影响从“季”进入的连播。
 
 ### 片段跳过
 
