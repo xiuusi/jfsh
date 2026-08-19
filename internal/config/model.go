@@ -6,8 +6,8 @@ import (
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/hacel/jfsh/internal/jellyfin"
 	"github.com/spf13/viper"
+	"github.com/xiuusi/jfsh/internal/jellyfin"
 )
 
 // form fields
@@ -28,6 +28,23 @@ type model struct {
 	currentInput int
 }
 
+// ValidateHost checks that the given host is a well-formed URL with an
+// http(s) scheme and a hostname. It is used by both the startup form and the
+// in-app settings screen.
+func ValidateHost(s string) error {
+	u, err := url.Parse(s)
+	if err != nil {
+		return errors.New("invalid format")
+	}
+	if u.Scheme == "" {
+		return errors.New("must include scheme (http:// or https://)")
+	}
+	if u.Host == "" {
+		return errors.New("URL must include host")
+	}
+	return nil
+}
+
 func initialModel() model {
 	form := make([]textinput.Model, 3)
 
@@ -35,19 +52,7 @@ func initialModel() model {
 	form[hostInput].Focus()
 	form[hostInput].Prompt = ""
 	form[hostInput].SetValue(viper.GetString("host"))
-	form[hostInput].Validate = func(s string) error {
-		u, err := url.Parse(s)
-		if err != nil {
-			return errors.New("invalid format")
-		}
-		if u.Scheme == "" {
-			return errors.New("must include scheme (http:// or https://)")
-		}
-		if u.Host == "" {
-			return errors.New("URL must include host")
-		}
-		return nil
-	}
+	form[hostInput].Validate = ValidateHost
 
 	form[usernameInput] = textinput.New()
 	form[usernameInput].Prompt = ""

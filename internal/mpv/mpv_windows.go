@@ -16,7 +16,7 @@ import (
 
 func createMpv() (*mpv, error) {
 	pipe := `\\.\pipe\jfsh-mpv-` + strconv.FormatInt(time.Now().UnixNano(), 10)
-	cmd := exec.Command("mpv", "--idle", "--input-ipc-server="+pipe)
+	cmd := exec.Command("mpv", "--idle=once", "--loop-playlist=no", "--input-ipc-server="+pipe)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("failed to create mpv: %w", err)
 	}
@@ -52,3 +52,7 @@ func createMpv() (*mpv, error) {
 		oldMpv:  isOldMpv(),
 	}, nil
 }
+
+// removeSocket is a no-op on Windows: named pipes are removed automatically
+// once the last handle to them is closed.
+func (c *mpv) removeSocket() {}

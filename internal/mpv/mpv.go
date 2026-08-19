@@ -7,16 +7,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"math/rand"
 	"net"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
-// isOldMpv returns true if mpv is older than 0.38.0
-func isOldMpv() bool {
+// detectOldMpv returns true if mpv is older than 0.38.0.
+func detectOldMpv() bool {
 	output, err := exec.Command("mpv", "--version").CombinedOutput()
 	if err != nil {
 		slog.Debug("failed to get mpv version", "error", err)
@@ -61,6 +62,18 @@ func isOldMpv() bool {
 	return false
 }
 
+// isOldMpv returns true if mpv is older than 0.38.0. The version check spawns
+// a subprocess, so the result is cached after the first call.
+var (
+	oldMpvOnce sync.Once
+	oldMpvRes  bool
+)
+
+func isOldMpv() bool {
+	oldMpvOnce.Do(func() { oldMpvRes = detectOldMpv() })
+	return oldMpvRes
+}
+
 type request struct {
 	Command any `json:"command"`
 	ID      int `json:"request_id,omitempty"`
@@ -83,9 +96,16 @@ type mpv struct {
 	cmd     *exec.Cmd
 	socket  string
 	oldMpv  bool // true if mpv is older than 0.38.0
+
+	reqID  atomic.Int32
+	closed bool // guards close() against being called twice
 }
 
 func (c *mpv) close() {
+	if c.closed {
+		return
+	}
+	c.closed = true
 	if c.conn != nil {
 		if err := c.conn.Close(); err != nil {
 			slog.Error("failed to close mpv socket connection", "err", err)
@@ -99,13 +119,11 @@ func (c *mpv) close() {
 			slog.Error("failed to wait for mpv process", "err", err)
 		}
 	}
-	if err := os.Remove(c.socket); err != nil {
-		slog.Error("failed to remove mpv socket", "err", err)
-	}
+	c.removeSocket()
 }
 
 func (c *mpv) send(command []any) error {
-	req := request{Command: command, ID: rand.Intn(1000)}
+	req := request{Command: command, ID: int(c.reqID.Add(1))}
 	data, err := json.Marshal(req)
 	if err != nil {
 		return fmt.Errorf("failed to marshal mpv command: %w", err)
@@ -124,6 +142,10 @@ func (c *mpv) observeProperty(name string) error {
 
 func (c *mpv) seekTo(pos float64) error {
 	return c.send([]any{"seek", pos, "absolute"})
+}
+
+func (c *mpv) quit() error {
+	return c.send([]any{"quit"})
 }
 
 func (c *mpv) prependFile(url, title string) error {

@@ -44,7 +44,7 @@ func (c *Client) GetNextUp() ([]Item, error) {
 func (c *Client) GetRecentlyAdded() ([]Item, error) {
 	res, _, err := c.api.ItemsAPI.GetItems(context.Background()).
 		Recursive(true).
-		IncludeItemTypes([]api.BaseItemKind{api.BASEITEMKIND_MOVIE, api.BASEITEMKIND_SERIES}).
+		IncludeItemTypes([]api.BaseItemKind{api.BASEITEMKIND_MOVIE, api.BASEITEMKIND_SERIES, api.BASEITEMKIND_EPISODE}).
 		Fields(itemFields).
 		Limit(100).
 		SortBy([]api.ItemSortBy{api.ITEMSORTBY_DATE_CREATED}).
@@ -116,14 +116,22 @@ func (c *Client) GetItemsByParent(parentId string) ([]Item, error) {
 	return res.Items, nil
 }
 
-func (c *Client) Search(query string) ([]Item, error) {
-	res, _, err := c.api.ItemsAPI.GetItems(context.Background()).
-		SearchTerm(query).
+func (c *Client) Search(query string, includeTypes []api.BaseItemKind, filters []api.ItemFilter) ([]Item, error) {
+	if len(includeTypes) == 0 {
+		includeTypes = []api.BaseItemKind{api.BASEITEMKIND_MOVIE, api.BASEITEMKIND_SERIES, api.BASEITEMKIND_EPISODE}
+	}
+	req := c.api.ItemsAPI.GetItems(context.Background()).
 		Recursive(true).
-		IncludeItemTypes([]api.BaseItemKind{api.BASEITEMKIND_MOVIE, api.BASEITEMKIND_SERIES}).
+		IncludeItemTypes(includeTypes).
 		Fields(itemFields).
-		Limit(100).
-		Execute()
+		Limit(100)
+	if query != "" {
+		req = req.SearchTerm(query)
+	}
+	if len(filters) > 0 {
+		req = req.Filters(filters)
+	}
+	res, _, err := req.Execute()
 	if err != nil {
 		return nil, err
 	}

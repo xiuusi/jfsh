@@ -1,7 +1,7 @@
 package main
 
 import (
-	"fmt"
+	"errors"
 	"log/slog"
 	"slices"
 	"strings"
@@ -9,39 +9,66 @@ import (
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/hacel/jfsh/internal/jellyfin"
-	"github.com/hacel/jfsh/internal/mpv"
+	"github.com/sj14/jellyfin-go/api"
+	"github.com/xiuusi/jfsh/internal/config"
+	"github.com/xiuusi/jfsh/internal/jellyfin"
+	"github.com/xiuusi/jfsh/internal/mpv"
 )
 
 type playbackStopped struct {
 	err error
 }
 
+func (m *model) searchFilterToItemTypes() []api.BaseItemKind {
+	switch m.searchFilter {
+	case searchFilterMovie:
+		return []api.BaseItemKind{api.BASEITEMKIND_MOVIE}
+	case searchFilterSeries:
+		return []api.BaseItemKind{api.BASEITEMKIND_SERIES}
+	case searchFilterEpisode:
+		return []api.BaseItemKind{api.BASEITEMKIND_EPISODE}
+	default:
+		return nil
+	}
+}
+
+// searchFilterToServerFilters returns the Jellyfin server-side filters for the
+// current search filter (watched/unwatched). Item type filters are handled by
+// searchFilterToItemTypes.
+func (m *model) searchFilterToServerFilters() []api.ItemFilter {
+	switch m.searchFilter {
+	case searchFilterWatched:
+		return []api.ItemFilter{api.ITEMFILTER_IS_PLAYED}
+	case searchFilterUnwatched:
+		return []api.ItemFilter{api.ITEMFILTER_IS_UNPLAYED}
+	default:
+		return nil
+	}
+}
+
 func (m *model) playItem() tea.Cmd {
+	m.stopPlayback = make(chan struct{})
 	client := m.client
 	item := m.items[m.currentItem]
-	if jellyfin.IsEpisode(item) {
+	idx := m.currentItem
+
+	if m.currentSeries != nil && jellyfin.IsSeason(*m.currentSeries) {
+		// browsing a season: play the whole episode list starting at the
+		// selected episode. The list is copied so the asynchronous playback
+		// goroutine isn't affected by later model mutations.
+		items := make([]jellyfin.Item, len(m.items))
+		copy(items, m.items)
 		return func() tea.Msg {
-			// get all episodes of the season and find the index of selected episode
-			items, err := client.GetEpisodes(item.GetSeriesId(), item.GetSeasonId())
-			if err != nil {
-				return err
-			}
-			idx := slices.IndexFunc(items, func(i jellyfin.Item) bool {
-				return item.GetId() == i.GetId()
-			})
-			if idx < 0 {
-				slog.Warn("episode not found in series episode list", "item", item.GetId())
-				return playbackStopped{fmt.Errorf("episode not found in series")}
-			}
-			if err := mpv.Play(client, items, idx); err != nil {
+			if err := mpv.Play(client, items, idx, m.stopPlayback); err != nil {
 				return playbackStopped{err}
 			}
 			return playbackStopped{nil}
 		}
 	}
+
+	// any other view (resume, search, next up, ...): play only the selected item
 	return func() tea.Msg {
-		if err := mpv.Play(client, []jellyfin.Item{item}, 0); err != nil {
+		if err := mpv.Play(client, []jellyfin.Item{item}, 0, m.stopPlayback); err != nil {
 			return playbackStopped{err}
 		}
 		return playbackStopped{nil}
@@ -73,117 +100,241 @@ func (m *model) toggleWatchedStatus() tea.Cmd {
 	}
 }
 
+// Settings screen.
+
+type configApplied struct {
+	client *jellyfin.Client
+	err    error
+}
+
+func (m *model) enterSettings() {
+	s := config.Current()
+	m.settingsInputs[settingsHostInput].SetValue(s.Host)
+	m.settingsInputs[settingsUsernameInput].SetValue(s.Username)
+	m.settingsInputs[settingsPasswordInput].SetValue(s.Password)
+	m.settingsInputs[settingsDeviceInput].SetValue(s.Device)
+	m.settingsInputs[settingsSegmentsInput].SetValue(strings.Join(s.SkipSegments, ", "))
+	m.settingsSaved = []string{
+		s.Host,
+		s.Username,
+		s.Password,
+		s.Device,
+		strings.Join(s.SkipSegments, ", "),
+	}
+	for i := range m.settingsInputs {
+		m.settingsInputs[i].Blur()
+	}
+	m.settingsCurrent = 0
+	m.settingsInputs[0].Focus()
+	m.settingsActive = true
+	m.settingsErr = nil
+	m.searchInput.Blur()
+	m.filterInput.Blur()
+	m.updateKeys()
+}
+
+func (m *model) exitSettings() {
+	m.settingsActive = false
+	for i := range m.settingsInputs {
+		m.settingsInputs[i].Blur()
+	}
+	m.updateKeys()
+}
+
+// cancelSettings restores the inputs to the values shown when the settings
+// screen was opened and returns to browsing without persisting anything.
+func (m *model) cancelSettings() {
+	for i, v := range m.settingsSaved {
+		m.settingsInputs[i].SetValue(v)
+		m.settingsInputs[i].Err = nil
+	}
+	m.settingsErr = nil
+	m.exitSettings()
+}
+
+func (m *model) refocusSettings() {
+	for i := range m.settingsInputs {
+		m.settingsInputs[i].Blur()
+	}
+	m.settingsInputs[m.settingsCurrent].Focus()
+}
+
+// submitSettings validates the form and, when valid, persists the settings and
+// re-initializes the jellyfin client asynchronously.
+func (m *model) submitSettings() tea.Cmd {
+	if err := m.settingsInputs[settingsHostInput].Err; err != nil {
+		m.settingsCurrent = settingsHostInput
+		m.refocusSettings()
+		return nil
+	}
+	if m.settingsInputs[settingsHostInput].Value() == "" {
+		m.settingsInputs[settingsHostInput].Err = errors.New("host must not be empty")
+		m.settingsCurrent = settingsHostInput
+		m.refocusSettings()
+		return nil
+	}
+	if m.settingsInputs[settingsUsernameInput].Value() == "" {
+		m.settingsInputs[settingsUsernameInput].Err = errors.New("username must not be empty")
+		m.settingsCurrent = settingsUsernameInput
+		m.refocusSettings()
+		return nil
+	}
+	if err := m.settingsInputs[settingsSegmentsInput].Err; err != nil {
+		m.settingsCurrent = settingsSegmentsInput
+		m.refocusSettings()
+		return nil
+	}
+
+	s := config.Settings{
+		Host:         m.settingsInputs[settingsHostInput].Value(),
+		Username:     m.settingsInputs[settingsUsernameInput].Value(),
+		Password:     m.settingsInputs[settingsPasswordInput].Value(),
+		Device:       m.settingsInputs[settingsDeviceInput].Value(),
+		SkipSegments: mustParseSkipSegments(m.settingsInputs[settingsSegmentsInput].Value()),
+	}
+	m.settingsErr = nil
+	m.loading = true
+	return func() tea.Msg {
+		client, err := config.Apply(s, version)
+		return configApplied{client, err}
+	}
+}
+
+// mustParseSkipSegments parses the segments input; the value is validated by
+// the input's Validate function, so a parse error here cannot happen.
+func mustParseSkipSegments(input string) []string {
+	segments, err := config.ParseSkipSegments(input)
+	if err != nil {
+		slog.Error("unexpected invalid skip_segments input", "err", err)
+		return nil
+	}
+	return segments
+}
+
 type fetchItemsResult struct {
+	seq   int
 	items []jellyfin.Item
 	err   error
 }
 
-func (m *model) fetchItems() tea.Cmd {
-	m.loading = true
-	client := m.client
-	if m.currentSeries != nil {
-		if jellyfin.IsSeries(*m.currentSeries) {
-			return func() tea.Msg {
-				items, err := client.GetSeasons(m.currentSeries.GetId())
-				if err != nil {
-					return fetchItemsResult{nil, err}
-				}
-				return fetchItemsResult{items, nil}
-			}
+// fetchItemsData performs the actual API call for the given (already captured)
+// model state. It is called from a tea.Cmd goroutine, so it must not touch the
+// model directly.
+func fetchItemsData(client *jellyfin.Client, currentSeries *jellyfin.Item, currentTab tab, query string, includeTypes []api.BaseItemKind, filters []api.ItemFilter) ([]jellyfin.Item, error) {
+	if currentSeries != nil {
+		if jellyfin.IsSeries(*currentSeries) {
+			return client.GetSeasons(currentSeries.GetId())
 		}
-		if jellyfin.IsSeason(*m.currentSeries) {
-			return func() tea.Msg {
-				items, err := client.GetEpisodes(m.currentSeries.GetSeriesId(), m.currentSeries.GetId())
-				if err != nil {
-					return fetchItemsResult{nil, err}
-				}
-				return fetchItemsResult{items, nil}
-			}
+		if jellyfin.IsSeason(*currentSeries) {
+			return client.GetEpisodes(currentSeries.GetSeriesId(), currentSeries.GetId())
 		}
-		if jellyfin.IsFolder(*m.currentSeries) {
-			return func() tea.Msg {
-				items, err := client.GetItemsByParent(m.currentSeries.GetId())
-				if err != nil {
-					return fetchItemsResult{nil, err}
-				}
-				return fetchItemsResult{items, nil}
-			}
+		if jellyfin.IsFolder(*currentSeries) {
+			return client.GetItemsByParent(currentSeries.GetId())
 		}
 	}
-	switch m.currentTab {
+	switch currentTab {
 	case Resume:
-		return func() tea.Msg {
-			items, err := client.GetResume()
-			if err != nil {
-				return fetchItemsResult{nil, err}
-			}
-			return fetchItemsResult{items, nil}
-		}
+		return client.GetResume()
 	case NextUp:
-		return func() tea.Msg {
-			items, err := client.GetNextUp()
-			if err != nil {
-				return fetchItemsResult{nil, err}
-			}
-			return fetchItemsResult{items, nil}
-		}
+		return client.GetNextUp()
 	case RecentlyAdded:
-		return func() tea.Msg {
-			items, err := client.GetRecentlyAdded()
-			if err != nil {
-				return fetchItemsResult{nil, err}
-			}
-			return fetchItemsResult{items, nil}
-		}
+		return client.GetRecentlyAdded()
 	case Libraries:
-		return func() tea.Msg {
-			items, err := client.GetLibraries()
-			if err != nil {
-				return fetchItemsResult{nil, err}
-			}
-			return fetchItemsResult{items, nil}
-		}
+		return client.GetLibraries()
 	case Search:
-		query := m.searchInput.Value()
-		return func() tea.Msg {
-			if query == "" {
-				return fetchItemsResult{nil, nil}
-			}
-			items, err := client.Search(query)
-			if err != nil {
-				return fetchItemsResult{nil, err}
-			}
-			return fetchItemsResult{items, nil}
+		// without a query or a watched-status filter there is nothing to
+		// search for; with a filter, list the matching items directly
+		if query == "" && len(filters) == 0 {
+			return nil, nil
 		}
+		return client.Search(query, includeTypes, filters)
 	default:
-		panic("oops, selected tab is not in switch statement")
+		slog.Error("unknown tab", "tab", currentTab)
+		return nil, nil
+	}
+}
+
+func (m *model) fetchItems() tea.Cmd {
+	m.loading = true
+	m.fetchSeq++
+	seq := m.fetchSeq
+	// capture all state read by the goroutine here to avoid data races with
+	// later updates
+	client := m.client
+	currentSeries := m.currentSeries
+	currentTab := m.currentTab
+	query := m.searchInput.Value()
+	includeTypes := m.searchFilterToItemTypes()
+	filters := m.searchFilterToServerFilters()
+	return func() tea.Msg {
+		items, err := fetchItemsData(client, currentSeries, currentTab, query, includeTypes, filters)
+		return fetchItemsResult{seq, items, err}
 	}
 }
 
 func (m *model) applyFilter() {
 	if !m.filterActive || m.filterInput.Value() == "" {
-		m.items = m.allItems
-		if m.currentItem >= len(m.items) {
-			m.currentItem = 0
+		m.items = make([]jellyfin.Item, len(m.allItems))
+		copy(m.items, m.allItems)
+	} else {
+		filterText := strings.ToLower(m.filterInput.Value())
+		var filtered []jellyfin.Item
+
+		for _, item := range m.allItems {
+			title := strings.ToLower(jellyfin.GetItemTitle(item))
+			desc := strings.ToLower(jellyfin.GetItemDescription(item))
+
+			if strings.Contains(title, filterText) || strings.Contains(desc, filterText) {
+				filtered = append(filtered, item)
+			}
 		}
-		return
+
+		m.items = filtered
 	}
 
-	filterText := strings.ToLower(m.filterInput.Value())
-	var filtered []jellyfin.Item
+	m.sortItems()
 
-	for _, item := range m.allItems {
-		title := strings.ToLower(jellyfin.GetItemTitle(item))
-		desc := strings.ToLower(jellyfin.GetItemDescription(item))
-
-		if strings.Contains(title, filterText) || strings.Contains(desc, filterText) {
-			filtered = append(filtered, item)
-		}
-	}
-
-	m.items = filtered
 	if m.currentItem >= len(m.items) {
 		m.currentItem = 0
+	}
+}
+
+func (m *model) sortItems() {
+	switch m.sortMode {
+	case sortName:
+		slices.SortFunc(m.items, func(a, b jellyfin.Item) int {
+			return strings.Compare(strings.ToLower(a.GetName()), strings.ToLower(b.GetName()))
+		})
+	case sortDate:
+		slices.SortFunc(m.items, func(a, b jellyfin.Item) int {
+			aDate := a.GetPremiereDate()
+			if aDate.IsZero() {
+				aDate = a.GetDateCreated()
+			}
+			bDate := b.GetPremiereDate()
+			if bDate.IsZero() {
+				bDate = b.GetDateCreated()
+			}
+			if aDate.Before(bDate) {
+				return 1
+			}
+			if aDate.After(bDate) {
+				return -1
+			}
+			return 0
+		})
+	case sortRating:
+		slices.SortFunc(m.items, func(a, b jellyfin.Item) int {
+			aRating := a.GetCommunityRating()
+			bRating := b.GetCommunityRating()
+			if aRating < bRating {
+				return 1
+			}
+			if aRating > bRating {
+				return -1
+			}
+			return 0
+		})
 	}
 }
 
@@ -191,32 +342,68 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 
 	case error:
+		// defensive: a raw error should never leave the UI in a broken state.
+		// In particular, if playback initialization failed, return to the list
+		// instead of getting stuck on the "Playing" screen.
 		m.err = msg
+		if m.playing != nil {
+			m.playing = nil
+			m.stopPlayback = nil
+			m.updateKeys()
+		}
 		return m, nil
 
 	case playbackStopped:
 		if msg.err != nil {
 			m.err = msg.err
+		} else {
+			m.err = nil
 		}
 		m.playing = nil
+		m.stopPlayback = nil
 		m.updateKeys()
+		if m.quitAfterPlayback {
+			m.quitAfterPlayback = false
+			return m, tea.Quit
+		}
 		return m, m.fetchItems()
 
 	case toggleWatchedResult:
 		m.loading = false
 		if msg.err != nil {
 			m.err = msg.err
+		} else {
+			m.err = nil
 		}
 		return m, m.fetchItems()
 
+	case configApplied:
+		m.loading = false
+		if msg.err != nil {
+			// keep the settings screen open so the user can correct the values
+			m.settingsErr = msg.err
+			return m, nil
+		}
+		m.client = msg.client
+		m.currentSeries = nil
+		m.navStack = nil
+		m.currentItem = 0
+		m.exitSettings()
+		return m, m.fetchItems()
+
 	case fetchItemsResult:
+		// ignore stale responses from earlier fetches
+		if msg.seq != m.fetchSeq {
+			return m, nil
+		}
 		m.loading = false
 		if msg.err != nil {
 			m.err = msg.err
+		} else {
+			m.err = nil
 		}
 		m.allItems = msg.items
-		m.filterInput.SetValue("")
-		m.filterActive = false
+		// keep the active filter across refreshes
 		m.applyFilter()
 		m.updateKeys()
 		return m, nil
@@ -233,7 +420,43 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		if key.Matches(msg, m.keyMap.ForceQuit) {
+			if m.playing != nil && m.stopPlayback != nil {
+				// stop playback first; the program quits once mpv has exited
+				close(m.stopPlayback)
+				m.stopPlayback = nil
+				m.quitAfterPlayback = true
+				return m, nil
+			}
 			return m, tea.Quit
+		}
+
+		if m.settingsActive {
+			switch msg.Type {
+			case tea.KeyEsc:
+				m.cancelSettings()
+				return m, nil
+			case tea.KeyEnter:
+				if m.settingsCurrent == len(m.settingsInputs)-1 {
+					return m, m.submitSettings()
+				}
+				m.settingsCurrent = (m.settingsCurrent + 1) % len(m.settingsInputs)
+				m.refocusSettings()
+				return m, nil
+			case tea.KeyShiftTab, tea.KeyCtrlP, tea.KeyUp:
+				m.settingsCurrent--
+				if m.settingsCurrent < 0 {
+					m.settingsCurrent = len(m.settingsInputs) - 1
+				}
+				m.refocusSettings()
+				return m, nil
+			case tea.KeyTab, tea.KeyCtrlN, tea.KeyDown:
+				m.settingsCurrent = (m.settingsCurrent + 1) % len(m.settingsInputs)
+				m.refocusSettings()
+				return m, nil
+			}
+			var cmd tea.Cmd
+			m.settingsInputs[m.settingsCurrent], cmd = m.settingsInputs[m.settingsCurrent].Update(msg)
+			return m, cmd
 		}
 
 		if m.searchInput.Focused() {
@@ -310,6 +533,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				m.currentTab = 0
 			}
+			m.currentItem = 0
 			m.updateKeys()
 			return m, m.fetchItems()
 		case key.Matches(msg, m.keyMap.PrevTab):
@@ -318,6 +542,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				m.currentTab = Search
 			}
+			m.currentItem = 0
 			m.updateKeys()
 			return m, m.fetchItems()
 
@@ -342,11 +567,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.updateKeys()
 			return m, nil
 
+		case key.Matches(msg, m.keyMap.Config):
+			m.enterSettings()
+			return m, nil
+
 		case key.Matches(msg, m.keyMap.Select):
 			item := m.items[m.currentItem]
 			if jellyfin.IsSeries(item) || jellyfin.IsSeason(item) || jellyfin.IsFolder(item) {
 				m.navStack = append(m.navStack, item)
-				m.currentSeries = &item
+				// point at the stack copy so Back navigation and the current
+				// view always refer to the same value
+				m.currentSeries = &m.navStack[len(m.navStack)-1]
 				m.updateKeys()
 				return m, m.fetchItems()
 			}
@@ -379,10 +610,29 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case key.Matches(msg, m.keyMap.ToggleWatched):
+			if m.loading {
+				return m, nil
+			}
 			return m, m.toggleWatchedStatus()
 
 		case key.Matches(msg, m.keyMap.Refresh):
+			if m.loading {
+				return m, nil
+			}
 			return m, m.fetchItems()
+
+		case key.Matches(msg, m.keyMap.CycleSearchFilter):
+			m.searchFilter = m.searchFilter.next()
+			m.currentItem = 0
+			m.updateKeys()
+			return m, m.fetchItems()
+
+		case key.Matches(msg, m.keyMap.CycleSort):
+			m.sortMode = m.sortMode.next()
+			m.currentItem = 0
+			m.applyFilter()
+			m.updateKeys()
+			return m, nil
 
 		case key.Matches(msg, m.keyMap.Quit):
 			return m, tea.Quit

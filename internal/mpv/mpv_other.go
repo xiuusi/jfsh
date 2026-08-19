@@ -15,7 +15,7 @@ import (
 
 func createMpv() (*mpv, error) {
 	socket := filepath.Join(os.TempDir(), fmt.Sprintf("jfsh-mpv-socket-%d", time.Now().UnixNano()))
-	cmd := exec.Command("mpv", "--idle", "--input-ipc-server="+socket)
+	cmd := exec.Command("mpv", "--idle=once", "--loop-playlist=no", "--input-ipc-server="+socket)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("failed to create mpv: %w", err)
 	}
@@ -44,4 +44,11 @@ func createMpv() (*mpv, error) {
 		socket:  socket,
 		oldMpv:  isOldMpv(),
 	}, nil
+}
+
+// removeSocket cleans up the unix socket file after mpv exits.
+func (c *mpv) removeSocket() {
+	if err := os.Remove(c.socket); err != nil {
+		slog.Error("failed to remove mpv socket", "err", err)
+	}
 }

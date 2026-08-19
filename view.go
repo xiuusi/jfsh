@@ -1,11 +1,12 @@
 package main
 
 import (
+	"fmt"
 	"math"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/hacel/jfsh/internal/jellyfin"
+	"github.com/xiuusi/jfsh/internal/jellyfin"
 )
 
 var (
@@ -38,7 +39,47 @@ var (
 
 	errStyle     = lipgloss.NewStyle().Foreground(errColor)
 	spinnerStyle = tabStyle.UnsetBackground().Foreground(brightPinkColor)
+
+	settingsTitleStyle = lipgloss.NewStyle().Margin(1, 0, 1, 1).Padding(0, 2).Background(pinkColor)
+	settingsLabelStyle = lipgloss.NewStyle().Margin(0, 1, 0, 1).Foreground(brightPinkColor)
+	settingsInputStyle = lipgloss.NewStyle().Foreground(textColor)
+	settingsErrStyle   = lipgloss.NewStyle().Margin(0, 0, 0, 1).Foreground(errColor)
+	settingsHintStyle  = lipgloss.NewStyle().Margin(1, 0, 0, 1).Foreground(dimTextColor)
 )
+
+// settingsView renders the settings screen for editing the configuration
+// (host, username, password, device, skip segments) from within the TUI.
+func (m model) settingsView() string {
+	sections := make([]string, 0, 14)
+	sections = append(sections, settingsTitleStyle.Render("Settings"))
+
+	if m.loading {
+		sections = append(sections, settingsLabelStyle.Render(m.spinner.View()+" applying..."))
+	}
+
+	labels := []string{"Host", "Username", "Password", "Device", "Skip segments"}
+	for i, label := range labels {
+		input := settingsInputStyle.Render(m.settingsInputs[i].View())
+		errText := ""
+		if e := m.settingsInputs[i].Err; e != nil {
+			errText = e.Error()
+		}
+		sections = append(sections,
+			lipgloss.JoinHorizontal(lipgloss.Top, settingsLabelStyle.Render(label), input),
+			settingsErrStyle.Render(errText),
+		)
+	}
+
+	if m.settingsErr != nil {
+		sections = append(sections, settingsErrStyle.Render("Error: "+m.settingsErr.Error()))
+	}
+
+	sections = append(sections, settingsHintStyle.Render("Enter: apply · Esc: cancel · Tab/Shift+Tab: next/prev field"))
+
+	content := lipgloss.JoinVertical(lipgloss.Left, sections...)
+	content = lipgloss.NewStyle().Width(m.width/2 + 12).Render(content)
+	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, content)
+}
 
 func (m model) View() string {
 	if m.playing != nil {
@@ -50,6 +91,10 @@ func (m model) View() string {
 			lipgloss.JoinVertical(lipgloss.Top, messageView, titleView, exitView),
 		)
 		return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, v)
+	}
+
+	if m.settingsActive {
+		return m.settingsView()
 	}
 
 	var sections []string
@@ -84,14 +129,22 @@ func (m model) View() string {
 		if m.loading {
 			spinnerView = spinnerStyle.Render(m.spinner.View())
 		}
-		v := lipgloss.JoinHorizontal(lipgloss.Top, tabsView, spinnerView)
+		var sortView string
+		if m.sortMode != sortDefault {
+			sortView = lipgloss.NewStyle().Foreground(pinkColor).Render(fmt.Sprintf(" Sort:%s", m.sortMode))
+		}
+		v := lipgloss.JoinHorizontal(lipgloss.Top, tabsView, spinnerView, sortView)
 		sections = append(sections, v)
 		availHeight -= lipgloss.Height(v)
 	}
 
 	{
 		if m.currentTab == Search {
-			v := searchInputStyle.Render(m.searchInput.View())
+			searchView := m.searchInput.View()
+			if m.searchFilter != searchFilterAll {
+				searchView += lipgloss.NewStyle().Foreground(pinkColor).Render(fmt.Sprintf(" [%s]", m.searchFilter))
+			}
+			v := searchInputStyle.Render(searchView)
 			sections = append(sections, v)
 			availHeight -= lipgloss.Height(v)
 		}
@@ -112,6 +165,11 @@ func (m model) View() string {
 		availHeight -= lipgloss.Height(helpView)
 	}
 
+	// clamp before rendering the list: on very short terminals (or before the
+	// first WindowSizeMsg, where height is 0) availHeight can go negative,
+	// which would panic in make()/range below
+	availHeight = max(availHeight, 0)
+
 	{
 		if len(m.items) > 0 {
 			itemsPerPage := max(availHeight/3, 1)
@@ -126,8 +184,10 @@ func (m model) View() string {
 				title := jellyfin.GetItemTitle(item)
 				desc := jellyfin.GetItemDescription(item)
 
-				// Prevent text from exceeding list width
-				textwidth := m.width - 6
+				// Prevent text from exceeding list width. The list container is
+				// m.width-2 wide and items carry ~2 cells of padding, so
+				// truncate to m.width-4 to avoid right-side overflow.
+				textwidth := m.width - 4
 				title = ansi.Truncate(title, textwidth, "…")
 				desc = ansi.Truncate(desc, textwidth, "…")
 				if i == m.currentItem {

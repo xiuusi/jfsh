@@ -1,15 +1,17 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"log"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"runtime/debug"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/hacel/jfsh/internal/config"
+	"github.com/xiuusi/jfsh/internal/config"
 
 	"github.com/adrg/xdg"
 	"github.com/spf13/pflag"
@@ -71,10 +73,17 @@ func main() {
 		slog.Info("enabled debug logging")
 	} else {
 		log.SetOutput(io.Discard)
+		// the default slog handler writes to stderr, which would corrupt the
+		// TUI output; discard it unless debug logging is enabled
+		slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	}
 
 	// first off, run a side bubbletea model that takes care of configuration and initializing the api client
-	client := config.Run(version, *cfgPath)
+	client, err := config.Run(version, *cfgPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "failed to initialize jfsh:", err)
+		os.Exit(1)
+	}
 	if client == nil {
 		// err handling should happen inside the config model, this means the user quit
 		return
@@ -83,6 +92,7 @@ func main() {
 	// now we can run the main bubbletea model
 	p := tea.NewProgram(initialModel(client), tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
-		panic(err)
+		fmt.Fprintln(os.Stderr, "failed to run jfsh:", err)
+		os.Exit(1)
 	}
 }

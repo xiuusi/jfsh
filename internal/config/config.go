@@ -2,23 +2,41 @@
 package config
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/google/uuid"
-	"github.com/hacel/jfsh/internal/jellyfin"
 	"github.com/spf13/viper"
+	"github.com/xiuusi/jfsh/internal/jellyfin"
 )
 
-func Run(clientVersion, path string) *jellyfin.Client {
+// writeConfig persists the current viper state to the config file. The config
+// file may not exist yet, in which case it is created. The file is chmod'd to
+// 0600 afterwards since it contains the password and API token in plaintext.
+func writeConfig() error {
+	if err := viper.WriteConfig(); err != nil {
+		if err := viper.SafeWriteConfig(); err != nil {
+			return err
+		}
+	}
+	if path := viper.ConfigFileUsed(); path != "" {
+		if err := os.Chmod(path, 0o600); err != nil {
+			return fmt.Errorf("failed to restrict config file permissions: %w", err)
+		}
+	}
+	return nil
+}
+
+func Run(clientVersion, path string) (*jellyfin.Client, error) {
 	viper.SetConfigFile(path)
 	viper.SetConfigType("yaml")
 
 	// auto-create config dir
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		panic(err)
+		return nil, fmt.Errorf("failed to create config directory: %w", err)
 	}
 
 	configModified := false
@@ -57,10 +75,8 @@ func Run(clientVersion, path string) *jellyfin.Client {
 	userID := viper.GetString("user_id")
 
 	if configModified {
-		if err := viper.WriteConfig(); err != nil {
-			if err := viper.SafeWriteConfig(); err != nil {
-				panic(err)
-			}
+		if err := writeConfig(); err != nil {
+			return nil, fmt.Errorf("failed to write config file: %w", err)
 		}
 	}
 
@@ -81,13 +97,11 @@ func Run(clientVersion, path string) *jellyfin.Client {
 				viper.Set("token", client.Token)
 				viper.Set("user_id", client.UserID)
 				slog.Info("updating token and user id", "token", client.Token, "user_id", client.UserID)
-				if err := viper.WriteConfig(); err != nil {
-					if err := viper.SafeWriteConfig(); err != nil {
-						panic(err)
-					}
+				if err := writeConfig(); err != nil {
+					slog.Error("failed to update token in config file", "err", err)
 				}
 			}
-			return client
+			return client, nil
 		}
 		slog.Error("failed to create client", "err", err)
 	}
@@ -95,9 +109,9 @@ func Run(clientVersion, path string) *jellyfin.Client {
 	// run the bubbletea form model otherwise
 	m, err := tea.NewProgram(initialModel(), tea.WithAltScreen()).Run()
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("failed to run config form: %w", err)
 	}
 	// the model should've created a valid client
 	client := m.(model).client
-	return client
+	return client, nil
 }

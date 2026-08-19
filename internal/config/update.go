@@ -1,9 +1,11 @@
 package config
 
 import (
+	"log/slog"
+
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/hacel/jfsh/internal/jellyfin"
 	"github.com/spf13/viper"
+	"github.com/xiuusi/jfsh/internal/jellyfin"
 )
 
 func (m *model) initClient() tea.Cmd {
@@ -45,10 +47,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		viper.Set("password", password)
 		viper.Set("user_id", msg.UserID)
 		viper.Set("token", msg.Token)
-		if err := viper.WriteConfig(); err != nil {
-			if err := viper.SafeWriteConfig(); err != nil {
-				panic(err)
-			}
+		if err := writeConfig(); err != nil {
+			// the client still works for this session even if persisting failed
+			slog.Error("failed to write config file", "err", err)
 		}
 		m.client = msg
 		return m, tea.Quit

@@ -6,8 +6,8 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/hacel/jfsh/internal/jellyfin"
 	"github.com/spf13/viper"
+	"github.com/xiuusi/jfsh/internal/jellyfin"
 )
 
 func secondsToTicks(seconds float64) int64 {
@@ -28,7 +28,16 @@ func isInsideSkippableSegment(segments map[float64]float64, pos float64) float64
 	return 0
 }
 
-func Play(client *jellyfin.Client, items []jellyfin.Item, index int) error {
+// isLastToFirstWrap reports whether mpv has wrapped from the final item to the
+// first item in a multi-item playlist.
+func isLastToFirstWrap(currentIndex, nextIndex, lastIndex int) bool {
+	return lastIndex > 0 && currentIndex == lastIndex && nextIndex == 0
+}
+
+// Play streams the given items (starting at index) to mpv and tracks playback
+// progress. If stop is closed while mpv is running, mpv is quit gracefully and
+// Play returns once playback has stopped.
+func Play(client *jellyfin.Client, items []jellyfin.Item, index int, stop <-chan struct{}) error {
 	mpv, err := createMpv()
 	if err != nil {
 		return fmt.Errorf("failed to create mpv client: %w", err)
@@ -46,11 +55,25 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int) error {
 		slog.Error("failed to register skip-segment keybinding", "err", err)
 	}
 
+	// abort playback (e.g. user pressed Ctrl+C in the TUI)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-stop:
+			slog.Info("stop requested; quitting mpv")
+			if err := mpv.quit(); err != nil {
+				slog.Error("failed to quit mpv", "err", err)
+			}
+		case <-done:
+		}
+	}()
+
 	// keeps track of the playlist index of items as they get loaded into mpv
 	playlistIDs := make([]int, 0, len(items))
 
 	// load file specified by index
-	url, err := jellyfin.GetStreamingURL(client.Host, items[index])
+	url, err := jellyfin.GetStreamingURL(client.Host, client.Token, items[index])
 	if err != nil {
 		return fmt.Errorf("failed to build streaming url: %w", err)
 	}
@@ -63,7 +86,7 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int) error {
 
 	// append to playlist the files after the index
 	for i := index + 1; i < len(items); i++ {
-		url, err := jellyfin.GetStreamingURL(client.Host, items[i])
+		url, err := jellyfin.GetStreamingURL(client.Host, client.Token, items[i])
 		if err != nil {
 			slog.Error("failed to build streaming url", "err", err, "item", items[i].GetName())
 			continue
@@ -77,7 +100,7 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int) error {
 
 	// prepend to playlist the files before the index
 	for i := index - 1; i >= 0; i-- {
-		url, err := jellyfin.GetStreamingURL(client.Host, items[i])
+		url, err := jellyfin.GetStreamingURL(client.Host, client.Token, items[i])
 		if err != nil {
 			slog.Error("failed to build streaming url", "err", err, "item", items[i].GetName())
 			continue
@@ -92,9 +115,25 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int) error {
 	pos := float64(0)
 	lastProgressUpdate := time.Now()
 	item := items[index]
+	currentOriginalIndex := index
+	lastOriginalIndex := len(items) - 1
+	finalStopReported := false
+	suppressProgress := false
 	skippableSegmentTypes := viper.GetStringSlice("skip_segments")
 	skippableSegments := make(map[float64]float64)
 	allSegments := make(map[float64]float64) // all segment types, for manual skip
+	reportStopped := func() {
+		if finalStopReported {
+			return
+		}
+		if err := client.ReportPlaybackStopped(item, secondsToTicks(pos)); err != nil {
+			slog.Error("failed to report playback stopped", "err", err, "item", item.GetName())
+		} else {
+			slog.Info("reported playback stopped", "item", item.GetName(), "pos", pos)
+		}
+		finalStopReported = true
+	}
+
 	for mpv.scanner.Scan() {
 		line := mpv.scanner.Text()
 		if line == "" {
@@ -112,6 +151,9 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int) error {
 			switch msg.Name {
 			case "time-pos":
 				if msg.Data == nil {
+					continue
+				}
+				if suppressProgress {
 					continue
 				}
 				data, ok := msg.Data.(float64)
@@ -136,7 +178,6 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int) error {
 						continue
 					}
 					logger.Info("reported progress", "item", item.GetName(), "pos", pos)
-					lastProgressUpdate = time.Now()
 				}
 			}
 
@@ -154,14 +195,35 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int) error {
 			}
 
 		case "start-file":
-			// figure out what item is being played
-			id := msg.PlaylistID - 1
-			if id >= len(playlistIDs) {
-				logger.Error("start-file event for unknown playlist id")
+			if msg.PlaylistID < 1 || msg.PlaylistID-1 >= len(playlistIDs) {
+				logger.Error("start-file event for unknown playlist id", "playlist_id", msg.PlaylistID)
 				return fmt.Errorf("start-file event for unknown playlist id: %d, did you load something manually?", msg.PlaylistID)
 			}
-			item = items[playlistIDs[msg.PlaylistID-1]]
-			logger.Info("received", "index", playlistIDs[msg.PlaylistID-1], "item", item.GetName())
+			entryIndex := playlistIDs[msg.PlaylistID-1]
+			if isLastToFirstWrap(currentOriginalIndex, entryIndex, lastOriginalIndex) {
+				logger.Info("detected last-to-first wrap; stopping playback", "item", item.GetName())
+				suppressProgress = true
+				reportStopped()
+				if err := mpv.quit(); err != nil {
+					logger.Error("failed to quit mpv after last episode", "err", err)
+				}
+				continue
+			}
+
+			item = items[entryIndex]
+			currentOriginalIndex = entryIndex
+			finalStopReported = false
+			logger.Info("received", "index", entryIndex, "item", item.GetName())
+
+			// reset position tracking for the new item: the first item resumes
+			// at its saved position, subsequent playlist entries start at 0.
+			// Without this, the start report would use the previous item's
+			// position (or 0 instead of the resume position for the first).
+			if entryIndex == index {
+				pos = start
+			} else {
+				pos = 0
+			}
 
 			// report playback start
 			if err := client.ReportPlaybackStart(item, secondsToTicks(pos)); err != nil {
@@ -203,7 +265,7 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int) error {
 			// load external subtitles
 			subtitles := jellyfin.GetExternalSubtitleStreams(item)
 			for _, subtitle := range subtitles {
-				subtitleURL := client.Host + subtitle.Path
+				subtitleURL := client.Host + subtitle.Path + "?api_key=" + client.Token
 				if err := mpv.addSubtitle(subtitleURL, subtitle.Title, subtitle.Language); err != nil {
 					logger.Error("failed to add subtitle", "err", err, "title", subtitle.Title, "language", subtitle.Language)
 				} else {
@@ -215,13 +277,23 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int) error {
 			logger.Info("received", "item", item.GetName())
 			lastProgressUpdate = time.Time{}
 
-		case "end-file", "shutdown":
-			logger.Info("received", "item", item.GetName())
-			if err := client.ReportPlaybackStopped(item, secondsToTicks(pos)); err != nil {
-				logger.Error("failed to report playback stopped", "err", err)
+		case "end-file":
+			// report every finished item so Jellyfin can mark it watched (or
+			// save its stop position); quit explicitly after the final item
+			if currentOriginalIndex == lastOriginalIndex {
+				logger.Info("end of playlist reached; stopping after final item", "item", item.GetName())
+				suppressProgress = true
+				reportStopped()
+				if err := mpv.quit(); err != nil {
+					logger.Error("failed to quit mpv after last episode", "err", err)
+				}
 			} else {
-				logger.Info("reported playback stopped", "item", item.GetName(), "pos", pos)
+				logger.Info("received", "item", item.GetName())
+				reportStopped()
 			}
+		case "shutdown":
+			logger.Info("received", "item", item.GetName())
+			reportStopped()
 		default:
 			logger.Debug("ignored")
 		}

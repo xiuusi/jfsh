@@ -2,28 +2,31 @@ package main
 
 import (
 	"github.com/charmbracelet/bubbles/key"
-	"github.com/hacel/jfsh/internal/jellyfin"
+	"github.com/xiuusi/jfsh/internal/jellyfin"
 )
 
 // KeyMap defines keybindings. It satisfies to the help.KeyMap interface, which is used to render the menu.
 type KeyMap struct {
 	// Keybindings used when browsing the list.
-	CursorUp      key.Binding
-	CursorDown    key.Binding
-	PageUp        key.Binding
-	PageDown      key.Binding
-	NextTab       key.Binding
-	PrevTab       key.Binding
-	GoToStart     key.Binding
-	GoToEnd       key.Binding
-	Search        key.Binding
-	ClearSearch   key.Binding
-	Filter        key.Binding
-	ClearFilter   key.Binding
-	Select        key.Binding
-	Back          key.Binding
-	ToggleWatched key.Binding
-	Refresh       key.Binding
+	CursorUp          key.Binding
+	CursorDown        key.Binding
+	PageUp            key.Binding
+	PageDown          key.Binding
+	NextTab           key.Binding
+	PrevTab           key.Binding
+	GoToStart         key.Binding
+	GoToEnd           key.Binding
+	Search            key.Binding
+	ClearSearch       key.Binding
+	Filter            key.Binding
+	ClearFilter       key.Binding
+	Select            key.Binding
+	Back              key.Binding
+	ToggleWatched     key.Binding
+	Refresh           key.Binding
+	CycleSearchFilter key.Binding
+	CycleSort         key.Binding
+	Config            key.Binding
 
 	// Keybindings used when searching.
 	CancelWhileSearching key.Binding
@@ -112,6 +115,18 @@ func defaultKeyMap() KeyMap {
 			key.WithKeys("r"),
 			key.WithHelp("r", "refresh"),
 		),
+		CycleSearchFilter: key.NewBinding(
+			key.WithKeys("t"),
+			key.WithHelp("t", "filter type"),
+		),
+		CycleSort: key.NewBinding(
+			key.WithKeys("s"),
+			key.WithHelp("s", "sort"),
+		),
+		Config: key.NewBinding(
+			key.WithKeys("c"),
+			key.WithHelp("c", "settings"),
+		),
 
 		// Searching.
 		CancelWhileSearching: key.NewBinding(
@@ -176,6 +191,9 @@ func (k KeyMap) FullHelp() [][]key.Binding {
 		},
 		[]key.Binding{
 			k.ToggleWatched,
+			k.CycleSearchFilter,
+			k.CycleSort,
+			k.Config,
 			k.Back,
 			k.Quit,
 			k.CloseFullHelp,
@@ -187,6 +205,9 @@ func (k KeyMap) ShortHelp() []key.Binding {
 	return []key.Binding{
 		k.Back,
 		k.ToggleWatched,
+		k.CycleSearchFilter,
+		k.CycleSort,
+		k.Config,
 
 		k.Search,
 		k.ClearSearch,
@@ -203,151 +224,118 @@ func (k KeyMap) ShortHelp() []key.Binding {
 	}
 }
 
-// updateKeys handles enabling and disabling of all keybinds based on UI state
+// updateKeys handles enabling and disabling of all keybinds based on UI state.
+// Every binding is disabled first, then the ones relevant for the current
+// state are re-enabled. This avoids the previous approach where each state
+// duplicated the full list of bindings and easily forgot one (e.g. PageUp).
 func (m *model) updateKeys() {
+	set := func(enabled bool, bindings ...*key.Binding) {
+		for _, b := range bindings {
+			b.SetEnabled(enabled)
+		}
+	}
+
+	// disable everything first
+	set(false,
+		&m.keyMap.CursorUp, &m.keyMap.CursorDown,
+		&m.keyMap.PageUp, &m.keyMap.PageDown,
+		&m.keyMap.NextTab, &m.keyMap.PrevTab,
+		&m.keyMap.GoToStart, &m.keyMap.GoToEnd,
+		&m.keyMap.Search, &m.keyMap.ClearSearch,
+		&m.keyMap.Filter, &m.keyMap.ClearFilter,
+		&m.keyMap.Select, &m.keyMap.Back,
+		&m.keyMap.ToggleWatched, &m.keyMap.Refresh,
+		&m.keyMap.CycleSearchFilter, &m.keyMap.CycleSort,
+		&m.keyMap.Config,
+		&m.keyMap.CancelWhileSearching, &m.keyMap.AcceptWhileSearching,
+		&m.keyMap.CancelWhileFiltering, &m.keyMap.AcceptWhileFiltering,
+		&m.keyMap.ShowFullHelp, &m.keyMap.CloseFullHelp,
+		&m.keyMap.Quit, &m.keyMap.ForceQuit,
+	)
+
+	canSelect := len(m.items) > 0 && m.currentItem < len(m.items)
+	canToggleWatched := canSelect && jellyfin.CanToggleWatched(m.items[m.currentItem])
+	showHelp := !m.help.ShowAll
+
+	// bindings shared by every "browsing" state (not focused, not playing)
+	browse := func(includeTabs bool, includeSearch bool, includeFilter bool, includeCycleFilter bool) {
+		set(true,
+			&m.keyMap.CursorUp, &m.keyMap.CursorDown,
+			&m.keyMap.PageUp, &m.keyMap.PageDown,
+			&m.keyMap.GoToStart, &m.keyMap.GoToEnd,
+			&m.keyMap.CycleSort,
+			&m.keyMap.Refresh,
+			&m.keyMap.Config,
+			&m.keyMap.Quit, &m.keyMap.ForceQuit,
+		)
+		if includeTabs {
+			set(true, &m.keyMap.NextTab, &m.keyMap.PrevTab)
+		}
+		if includeSearch {
+			m.keyMap.Search.SetEnabled(true)
+			if m.searchInput.Value() != "" {
+				m.keyMap.ClearSearch.SetEnabled(true)
+			}
+		}
+		if includeFilter {
+			m.keyMap.Filter.SetEnabled(true)
+			if m.filterActive {
+				m.keyMap.ClearFilter.SetEnabled(true)
+			}
+		}
+		if includeCycleFilter {
+			m.keyMap.CycleSearchFilter.SetEnabled(true)
+		}
+		if canSelect {
+			m.keyMap.Select.SetEnabled(true)
+		}
+		if canToggleWatched {
+			m.keyMap.ToggleWatched.SetEnabled(true)
+		}
+		if showHelp {
+			m.keyMap.ShowFullHelp.SetEnabled(true)
+		} else {
+			m.keyMap.CloseFullHelp.SetEnabled(true)
+		}
+	}
+
 	switch {
+	case m.settingsActive:
+		// the settings screen handles its own keys (enter/esc/tab); only the
+		// force quit stays active
+		set(true, &m.keyMap.ForceQuit)
+
 	case m.filterInput.Focused():
-		m.keyMap.CursorUp.SetEnabled(false)
-		m.keyMap.CursorDown.SetEnabled(false)
-		m.keyMap.NextTab.SetEnabled(false)
-		m.keyMap.PrevTab.SetEnabled(false)
-		m.keyMap.GoToStart.SetEnabled(false)
-		m.keyMap.GoToEnd.SetEnabled(false)
-		m.keyMap.Search.SetEnabled(false)
-		m.keyMap.ClearSearch.SetEnabled(false)
-		m.keyMap.Filter.SetEnabled(false)
-		m.keyMap.ClearFilter.SetEnabled(false)
-		m.keyMap.Select.SetEnabled(false)
-		m.keyMap.Back.SetEnabled(false)
-		m.keyMap.ToggleWatched.SetEnabled(false)
-		m.keyMap.Refresh.SetEnabled(false)
-		m.keyMap.CancelWhileSearching.SetEnabled(false)
-		m.keyMap.AcceptWhileSearching.SetEnabled(false)
-		m.keyMap.CancelWhileFiltering.SetEnabled(true)
-		m.keyMap.AcceptWhileFiltering.SetEnabled(true)
-		m.keyMap.ShowFullHelp.SetEnabled(false)
-		m.keyMap.CloseFullHelp.SetEnabled(false)
-		m.keyMap.Quit.SetEnabled(false)
-		m.keyMap.ForceQuit.SetEnabled(true)
+		// only cancel/accept + force quit work while typing a filter
+		set(true,
+			&m.keyMap.CancelWhileFiltering,
+			&m.keyMap.AcceptWhileFiltering,
+			&m.keyMap.ForceQuit,
+		)
 
 	case m.playing != nil:
-		m.keyMap.CursorUp.SetEnabled(false)
-		m.keyMap.CursorDown.SetEnabled(false)
-		m.keyMap.NextTab.SetEnabled(false)
-		m.keyMap.PrevTab.SetEnabled(false)
-		m.keyMap.GoToStart.SetEnabled(false)
-		m.keyMap.GoToEnd.SetEnabled(false)
-		m.keyMap.Search.SetEnabled(false)
-		m.keyMap.ClearSearch.SetEnabled(false)
-		m.keyMap.Filter.SetEnabled(false)
-		m.keyMap.ClearFilter.SetEnabled(false)
-		m.keyMap.Select.SetEnabled(false)
-		m.keyMap.Back.SetEnabled(false)
-		m.keyMap.ToggleWatched.SetEnabled(false)
-		m.keyMap.Refresh.SetEnabled(false)
-		m.keyMap.CancelWhileSearching.SetEnabled(false)
-		m.keyMap.AcceptWhileSearching.SetEnabled(false)
-		m.keyMap.CancelWhileFiltering.SetEnabled(false)
-		m.keyMap.AcceptWhileFiltering.SetEnabled(false)
-		m.keyMap.ShowFullHelp.SetEnabled(false)
-		m.keyMap.CloseFullHelp.SetEnabled(false)
-		m.keyMap.Quit.SetEnabled(false)
-		m.keyMap.ForceQuit.SetEnabled(false)
+		// while playing, the only thing that should work is Ctrl+C: it stops
+		// playback and then quits the program
+		set(true, &m.keyMap.ForceQuit)
 
 	case m.currentSeries != nil:
-		m.keyMap.CursorUp.SetEnabled(true)
-		m.keyMap.CursorDown.SetEnabled(true)
-		m.keyMap.NextTab.SetEnabled(false)
-		m.keyMap.PrevTab.SetEnabled(false)
-		m.keyMap.GoToStart.SetEnabled(true)
-		m.keyMap.GoToEnd.SetEnabled(true)
-		m.keyMap.Search.SetEnabled(false)
-		m.keyMap.ClearSearch.SetEnabled(false)
-		m.keyMap.Filter.SetEnabled(true)
-		m.keyMap.ClearFilter.SetEnabled(m.filterActive)
-		m.keyMap.Select.SetEnabled(len(m.items) > 0 && m.currentItem < len(m.items))
+		// browsing inside a series/season/folder: no tabs or search
+		browse(false, false, true, false)
 		m.keyMap.Back.SetEnabled(true)
-		m.keyMap.ToggleWatched.SetEnabled(len(m.items) > 0 && m.currentItem < len(m.items) && !jellyfin.IsSeries(m.items[m.currentItem]))
-		m.keyMap.Refresh.SetEnabled(true)
-		m.keyMap.CancelWhileSearching.SetEnabled(false)
-		m.keyMap.AcceptWhileSearching.SetEnabled(false)
-		m.keyMap.CancelWhileFiltering.SetEnabled(false)
-		m.keyMap.AcceptWhileFiltering.SetEnabled(false)
-		m.keyMap.ShowFullHelp.SetEnabled(!m.help.ShowAll)
-		m.keyMap.CloseFullHelp.SetEnabled(m.help.ShowAll)
-		m.keyMap.Quit.SetEnabled(true)
-		m.keyMap.ForceQuit.SetEnabled(true)
 
 	case m.currentTab != Search:
-		m.keyMap.CursorUp.SetEnabled(true)
-		m.keyMap.CursorDown.SetEnabled(true)
-		m.keyMap.NextTab.SetEnabled(true)
-		m.keyMap.PrevTab.SetEnabled(true)
-		m.keyMap.GoToStart.SetEnabled(true)
-		m.keyMap.GoToEnd.SetEnabled(true)
-		m.keyMap.Search.SetEnabled(false)
-		m.keyMap.ClearSearch.SetEnabled(false)
-		m.keyMap.Filter.SetEnabled(true)
-		m.keyMap.ClearFilter.SetEnabled(m.filterActive)
-		m.keyMap.Select.SetEnabled(len(m.items) > 0 && m.currentItem < len(m.items))
-		m.keyMap.Back.SetEnabled(false)
-		m.keyMap.ToggleWatched.SetEnabled(len(m.items) > 0 && m.currentItem < len(m.items) && !jellyfin.IsSeries(m.items[m.currentItem]))
-		m.keyMap.Refresh.SetEnabled(true)
-		m.keyMap.CancelWhileSearching.SetEnabled(false)
-		m.keyMap.AcceptWhileSearching.SetEnabled(false)
-		m.keyMap.CancelWhileFiltering.SetEnabled(false)
-		m.keyMap.AcceptWhileFiltering.SetEnabled(false)
-		m.keyMap.ShowFullHelp.SetEnabled(!m.help.ShowAll)
-		m.keyMap.CloseFullHelp.SetEnabled(m.help.ShowAll)
-		m.keyMap.Quit.SetEnabled(true)
-		m.keyMap.ForceQuit.SetEnabled(true)
+		browse(true, false, true, false)
 
-	case m.currentTab == Search && !m.searchInput.Focused():
-		m.keyMap.CursorUp.SetEnabled(true)
-		m.keyMap.CursorDown.SetEnabled(true)
-		m.keyMap.NextTab.SetEnabled(true)
-		m.keyMap.PrevTab.SetEnabled(true)
-		m.keyMap.GoToStart.SetEnabled(true)
-		m.keyMap.GoToEnd.SetEnabled(true)
-		m.keyMap.Search.SetEnabled(true)
-		m.keyMap.ClearSearch.SetEnabled(m.searchInput.Value() != "")
-		m.keyMap.Filter.SetEnabled(false)
-		m.keyMap.ClearFilter.SetEnabled(false)
-		m.keyMap.Select.SetEnabled(len(m.items) > 0 && m.currentItem < len(m.items))
-		m.keyMap.Back.SetEnabled(false)
-		m.keyMap.ToggleWatched.SetEnabled(len(m.items) > 0 && m.currentItem < len(m.items) && !jellyfin.IsSeries(m.items[m.currentItem]))
-		m.keyMap.Refresh.SetEnabled(true)
-		m.keyMap.CancelWhileSearching.SetEnabled(false)
-		m.keyMap.AcceptWhileSearching.SetEnabled(false)
-		m.keyMap.CancelWhileFiltering.SetEnabled(false)
-		m.keyMap.AcceptWhileFiltering.SetEnabled(false)
-		m.keyMap.ShowFullHelp.SetEnabled(!m.help.ShowAll)
-		m.keyMap.CloseFullHelp.SetEnabled(m.help.ShowAll)
-		m.keyMap.Quit.SetEnabled(true)
-		m.keyMap.ForceQuit.SetEnabled(true)
+	case m.searchInput.Focused():
+		// typing a search query
+		set(true,
+			&m.keyMap.CancelWhileSearching,
+			&m.keyMap.AcceptWhileSearching,
+			&m.keyMap.ForceQuit,
+		)
 
-	case m.currentTab == Search && m.searchInput.Focused():
-		m.keyMap.CursorUp.SetEnabled(false)
-		m.keyMap.CursorDown.SetEnabled(false)
-		m.keyMap.NextTab.SetEnabled(false)
-		m.keyMap.PrevTab.SetEnabled(false)
-		m.keyMap.GoToStart.SetEnabled(false)
-		m.keyMap.GoToEnd.SetEnabled(false)
-		m.keyMap.Search.SetEnabled(false)
-		m.keyMap.ClearSearch.SetEnabled(false)
-		m.keyMap.Filter.SetEnabled(false)
-		m.keyMap.ClearFilter.SetEnabled(false)
-		m.keyMap.Select.SetEnabled(false)
-		m.keyMap.Back.SetEnabled(false)
-		m.keyMap.ToggleWatched.SetEnabled(false)
-		m.keyMap.Refresh.SetEnabled(false)
-		m.keyMap.CancelWhileSearching.SetEnabled(true)
-		m.keyMap.AcceptWhileSearching.SetEnabled(true)
-		m.keyMap.CancelWhileFiltering.SetEnabled(false)
-		m.keyMap.AcceptWhileFiltering.SetEnabled(false)
-		m.keyMap.ShowFullHelp.SetEnabled(false)
-		m.keyMap.CloseFullHelp.SetEnabled(false)
-		m.keyMap.Quit.SetEnabled(false)
-		m.keyMap.ForceQuit.SetEnabled(true)
+	default:
+		// search tab, not focused
+		browse(true, true, false, true)
 	}
 }

@@ -2,6 +2,7 @@ package jellyfin
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/sj14/jellyfin-go/api"
@@ -89,7 +90,10 @@ func GetResumePosition(item Item) (ticks int64) {
 	return
 }
 
-func GetStreamingURL(host string, item Item) (string, error) {
+// GetStreamingURL builds the mpv stream URL for an item. The API token is
+// included as a query parameter because mpv can't send an Authorization header
+// (the same approach is used for external subtitle URLs).
+func GetStreamingURL(host, token string, item Item) (string, error) {
 	host, err := normalizeHost(host)
 	if err != nil {
 		return "", err
@@ -98,7 +102,10 @@ func GetStreamingURL(host string, item Item) (string, error) {
 	if id == "" {
 		return "", fmt.Errorf("item id is empty")
 	}
-	return fmt.Sprintf("%s/videos/%s/stream?static=true", host, id), nil
+	q := url.Values{}
+	q.Set("static", "true")
+	q.Set("api_key", token)
+	return fmt.Sprintf("%s/videos/%s/stream?%s", host, id, q.Encode()), nil
 }
 
 func GetMediaTitle(item Item) string {
@@ -265,6 +272,10 @@ func IsFolder(item Item) bool {
 		kind == api.BASEITEMKIND_SEASON
 }
 
+func CanToggleWatched(item Item) bool {
+	return IsMovie(item) || IsEpisode(item) || IsVideo(item)
+}
+
 func Watched(item Item) bool {
 	if data, ok := item.GetUserDataOk(); ok {
 		return data.GetPlayed()
@@ -284,7 +295,7 @@ func GetExternalSubtitleStreams(item Item) []ExternalSubtitleStream {
 	var subtitles []ExternalSubtitleStream
 	streams := item.GetMediaStreams()
 	for _, stream := range streams {
-		if stream.GetType() == "Subtitle" && stream.GetIsExternal() {
+		if stream.GetType() == api.MEDIASTREAMTYPE_SUBTITLE && stream.GetIsExternal() {
 			index := stream.GetIndex()
 			subtitle := ExternalSubtitleStream{}
 			if lang, ok := stream.GetLanguageOk(); ok && lang != nil {

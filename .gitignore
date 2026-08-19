@@ -3,3 +3,7 @@ jfsh.yaml
 jfsh
 *.log
 dist/
+
+# local go build caches
+.gocache/
+.gopath/
