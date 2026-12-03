@@ -6,7 +6,7 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/spf13/viper"
+	"github.com/xiuusi/jfsh/internal/config"
 	"github.com/xiuusi/jfsh/internal/jellyfin"
 )
 
@@ -49,10 +49,11 @@ func shouldSkipReporting(item jellyfin.Item, enabled bool) bool {
 // progress. If stop is closed while mpv is running, mpv is quit gracefully and
 // Play returns once playback has stopped.
 //
-// When skipWatchedReporting is true, movies and episodes that are already
-// marked as watched play normally but no playback start/progress/stop events
-// are reported to the server.
-func Play(client *jellyfin.Client, items []jellyfin.Item, index int, stop <-chan struct{}, skipWatchedReporting bool) error {
+// When the session is configured to skip watched reporting, movies and
+// episodes that are already marked as watched play normally but no playback
+// start/progress/stop events are reported to the server.
+func Play(session *config.Session, items []jellyfin.Item, index int, stop <-chan struct{}) error {
+	client := session.Client
 	mpv, err := createMpv()
 	if err != nil {
 		return fmt.Errorf("failed to create mpv client: %w", err)
@@ -88,7 +89,7 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int, stop <-chan
 	playlistIDs := make([]int, 0, len(items))
 
 	// load file specified by index
-	url, err := jellyfin.GetStreamingURL(client.Host, client.Token, items[index])
+	url, err := jellyfin.GetStreamingURL(session.Host, session.Token, items[index])
 	if err != nil {
 		return fmt.Errorf("failed to build streaming url: %w", err)
 	}
@@ -101,7 +102,7 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int, stop <-chan
 
 	// append to playlist the files after the index
 	for i := index + 1; i < len(items); i++ {
-		url, err := jellyfin.GetStreamingURL(client.Host, client.Token, items[i])
+		url, err := jellyfin.GetStreamingURL(session.Host, session.Token, items[i])
 		if err != nil {
 			slog.Error("failed to build streaming url", "err", err, "item", items[i].GetName())
 			continue
@@ -115,7 +116,7 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int, stop <-chan
 
 	// prepend to playlist the files before the index
 	for i := index - 1; i >= 0; i-- {
-		url, err := jellyfin.GetStreamingURL(client.Host, client.Token, items[i])
+		url, err := jellyfin.GetStreamingURL(session.Host, session.Token, items[i])
 		if err != nil {
 			slog.Error("failed to build streaming url", "err", err, "item", items[i].GetName())
 			continue
@@ -135,7 +136,7 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int, stop <-chan
 	finalStopReported := false
 	suppressProgress := false
 	skipReporting := false
-	skippableSegmentTypes := viper.GetStringSlice("skip_segments")
+	skippableSegmentTypes := session.SkipSegments
 	skippableSegments := make(map[float64]float64)
 	allSegments := make(map[float64]float64) // all segment types, for manual skip
 	reportStopped := func() {
@@ -238,7 +239,7 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int, stop <-chan
 			item = items[entryIndex]
 			currentOriginalIndex = entryIndex
 			finalStopReported = false
-			skipReporting = shouldSkipReporting(item, skipWatchedReporting)
+			skipReporting = shouldSkipReporting(item, session.SkipWatchedReporting)
 			if skipReporting {
 				logger.Info("watched item replay: playback will not be reported to the server", "item", item.GetName())
 			}
@@ -296,7 +297,7 @@ func Play(client *jellyfin.Client, items []jellyfin.Item, index int, stop <-chan
 			// load external subtitles
 			subtitles := jellyfin.GetExternalSubtitleStreams(item)
 			for _, subtitle := range subtitles {
-				subtitleURL := client.Host + subtitle.Path + "?api_key=" + client.Token
+				subtitleURL := session.Host + subtitle.Path + "?api_key=" + session.Token
 				if err := mpv.addSubtitle(subtitleURL, subtitle.Title, subtitle.Language); err != nil {
 					logger.Error("failed to add subtitle", "err", err, "title", subtitle.Title, "language", subtitle.Language)
 				} else {

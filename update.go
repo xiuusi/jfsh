@@ -10,7 +10,6 @@ import (
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/sj14/jellyfin-go/api"
-	"github.com/spf13/viper"
 	"github.com/xiuusi/jfsh/internal/config"
 	"github.com/xiuusi/jfsh/internal/jellyfin"
 	"github.com/xiuusi/jfsh/internal/mpv"
@@ -49,7 +48,7 @@ func (m *model) searchFilterToServerFilters() []api.ItemFilter {
 
 func (m *model) playItem() tea.Cmd {
 	m.stopPlayback = make(chan struct{})
-	client := m.client
+	session := m.session
 	item := m.items[m.currentItem]
 	idx := m.currentItem
 
@@ -61,7 +60,7 @@ func (m *model) playItem() tea.Cmd {
 		items := make([]jellyfin.Item, len(m.items))
 		copy(items, m.items)
 		return func() tea.Msg {
-			if err := mpv.Play(client, items, idx, m.stopPlayback, false); err != nil {
+			if err := mpv.Play(session, items, idx, m.stopPlayback); err != nil {
 				return playbackStopped{err}
 			}
 			return playbackStopped{nil}
@@ -70,10 +69,10 @@ func (m *model) playItem() tea.Cmd {
 
 	// any other view (resume, search, next up, ...): play only the selected item.
 	// Movies and episodes already marked as watched are played without
-	// reporting playback records when skip_watched_reporting is enabled.
-	skipWatchedReporting := viper.GetBool("skip_watched_reporting")
+	// reporting playback records when skip_watched_reporting is enabled (the
+	// default).
 	return func() tea.Msg {
-		if err := mpv.Play(client, []jellyfin.Item{item}, 0, m.stopPlayback, skipWatchedReporting); err != nil {
+		if err := mpv.Play(session, []jellyfin.Item{item}, 0, m.stopPlayback); err != nil {
 			return playbackStopped{err}
 		}
 		return playbackStopped{nil}
@@ -86,7 +85,7 @@ type toggleWatchedResult struct {
 
 func (m *model) toggleWatchedStatus() tea.Cmd {
 	m.loading = true
-	client := m.client
+	client := m.session.Client
 	item := m.items[m.currentItem]
 	if jellyfin.Watched(item) {
 		return func() tea.Msg {
@@ -108,12 +107,12 @@ func (m *model) toggleWatchedStatus() tea.Cmd {
 // Settings screen.
 
 type configApplied struct {
-	client *jellyfin.Client
-	err    error
+	session *config.Session
+	err     error
 }
 
 func (m *model) enterSettings() {
-	s := config.Current()
+	s := m.session.Settings()
 	m.settingsInputs[settingsHostInput].SetValue(s.Host)
 	m.settingsInputs[settingsUsernameInput].SetValue(s.Username)
 	m.settingsInputs[settingsPasswordInput].SetValue(s.Password)
@@ -200,8 +199,8 @@ func (m *model) submitSettings() tea.Cmd {
 	m.settingsErr = nil
 	m.loading = true
 	return func() tea.Msg {
-		client, err := config.Apply(s, version)
-		return configApplied{client, err}
+		session, err := config.Apply(m.session, s)
+		return configApplied{session, err}
 	}
 }
 
@@ -225,34 +224,34 @@ type fetchItemsResult struct {
 // fetchItemsData performs the actual API call for the given (already captured)
 // model state. It is called from a tea.Cmd goroutine, so it must not touch the
 // model directly.
-func fetchItemsData(client *jellyfin.Client, currentSeries *jellyfin.Item, currentTab tab, query string, includeTypes []api.BaseItemKind, filters []api.ItemFilter) ([]jellyfin.Item, error) {
+func fetchItemsData(session *config.Session, currentSeries *jellyfin.Item, currentTab tab, query string, includeTypes []api.BaseItemKind, filters []api.ItemFilter) ([]jellyfin.Item, error) {
 	if currentSeries != nil {
 		if jellyfin.IsSeries(*currentSeries) {
-			return client.GetSeasons(currentSeries.GetId())
+			return session.Client.GetSeasons(currentSeries.GetId(), session.UserID)
 		}
 		if jellyfin.IsSeason(*currentSeries) {
-			return client.GetEpisodes(currentSeries.GetSeriesId(), currentSeries.GetId())
+			return session.Client.GetEpisodes(currentSeries.GetSeriesId(), currentSeries.GetId())
 		}
 		if jellyfin.IsFolder(*currentSeries) {
-			return client.GetItemsByParent(currentSeries.GetId())
+			return session.Client.GetItemsByParent(currentSeries.GetId())
 		}
 	}
 	switch currentTab {
 	case Resume:
-		return client.GetResume()
+		return session.Client.GetResume(session.UserID)
 	case NextUp:
-		return client.GetNextUp()
+		return session.Client.GetNextUp()
 	case RecentlyAdded:
-		return client.GetRecentlyAdded()
+		return session.Client.GetRecentlyAdded()
 	case Libraries:
-		return client.GetLibraries()
+		return session.Client.GetLibraries(session.UserID)
 	case Search:
 		// without a query or a watched-status filter there is nothing to
 		// search for; with a filter, list the matching items directly
 		if query == "" && len(filters) == 0 {
 			return nil, nil
 		}
-		return client.Search(query, includeTypes, filters)
+		return session.Client.Search(query, includeTypes, filters)
 	default:
 		slog.Error("unknown tab", "tab", currentTab)
 		return nil, nil
@@ -265,14 +264,14 @@ func (m *model) fetchItems() tea.Cmd {
 	seq := m.fetchSeq
 	// capture all state read by the goroutine here to avoid data races with
 	// later updates
-	client := m.client
+	session := m.session
 	currentSeries := m.currentSeries
 	currentTab := m.currentTab
 	query := m.searchInput.Value()
 	includeTypes := m.searchFilterToItemTypes()
 	filters := m.searchFilterToServerFilters()
 	return func() tea.Msg {
-		items, err := fetchItemsData(client, currentSeries, currentTab, query, includeTypes, filters)
+		items, err := fetchItemsData(session, currentSeries, currentTab, query, includeTypes, filters)
 		return fetchItemsResult{seq, items, err}
 	}
 }
@@ -389,7 +388,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.settingsErr = msg.err
 			return m, nil
 		}
-		m.client = msg.client
+		m.session = msg.session
 		m.currentSeries = nil
 		m.navStack = nil
 		m.currentItem = 0

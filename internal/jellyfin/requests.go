@@ -2,125 +2,110 @@ package jellyfin
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
 
 	"github.com/sj14/jellyfin-go/api"
 )
 
 // itemFields are the fields requested for items in list views.
-// Genres is needed for genre tags in descriptions; MediaStreams for video info.
+// Genres is needed for genre tags in descriptions; MediaStreams for video info;
+// the count fields are needed for correct season/episode display.
 var itemFields = []api.ItemFields{api.ITEMFIELDS_MEDIA_STREAMS, api.ITEMFIELDS_GENRES, api.ITEMFIELDS_CHILD_COUNT, api.ITEMFIELDS_RECURSIVE_ITEM_COUNT}
 
-func (c *Client) GetResume() ([]Item, error) {
-	res, _, err := c.api.ItemsAPI.GetResumeItems(context.Background()).
-		UserId(c.UserID).
-		Fields(itemFields).
-		Execute()
+// itemQueryResult normalizes a generated item query result and logs its
+// outcome. Errors and responses are logged without their (potentially
+// sensitive) contents.
+func itemQueryResult(operation string, res *api.BaseItemDtoQueryResult, response *http.Response, err error) ([]Item, error) {
 	if err != nil {
+		attrs := []any{"operation", operation, "error_type", fmt.Sprintf("%T", err)}
+		if response != nil {
+			attrs = append(attrs, "status_code", response.StatusCode)
+		}
+		slog.Error("item query failed", attrs...)
 		return nil, err
 	}
+	if res == nil {
+		return []Item{}, nil
+	}
+	slog.Debug("item query completed", "operation", operation, "item_count", len(res.Items))
 	if res.Items == nil {
 		return []Item{}, nil
 	}
 	return res.Items, nil
 }
 
+func (c *Client) GetResume(userID string) ([]Item, error) {
+	res, response, err := c.ItemsAPI.GetResumeItems(context.Background()).
+		UserId(userID).
+		IncludeItemTypes([]api.BaseItemKind{api.BASEITEMKIND_MOVIE, api.BASEITEMKIND_EPISODE, api.BASEITEMKIND_VIDEO}).
+		Fields(itemFields).
+		Execute()
+	return itemQueryResult("resume", res, response, err)
+}
+
 func (c *Client) GetNextUp() ([]Item, error) {
-	res, _, err := c.api.TvShowsAPI.GetNextUp(context.Background()).
+	res, response, err := c.TvShowsAPI.GetNextUp(context.Background()).
 		Fields(itemFields).
 		EnableTotalRecordCount(false).
 		DisableFirstEpisode(false).
 		EnableResumable(false).
 		EnableRewatching(false).
 		Execute()
-	if err != nil {
-		return nil, err
-	}
-	if res.Items == nil {
-		return []Item{}, nil
-	}
-	return res.Items, nil
+	return itemQueryResult("next_up", res, response, err)
 }
 
 func (c *Client) GetRecentlyAdded() ([]Item, error) {
-	res, _, err := c.api.ItemsAPI.GetItems(context.Background()).
+	res, response, err := c.ItemsAPI.GetItems(context.Background()).
 		Recursive(true).
-		IncludeItemTypes([]api.BaseItemKind{api.BASEITEMKIND_MOVIE, api.BASEITEMKIND_SERIES, api.BASEITEMKIND_EPISODE}).
+		IncludeItemTypes([]api.BaseItemKind{api.BASEITEMKIND_MOVIE, api.BASEITEMKIND_SERIES, api.BASEITEMKIND_EPISODE, api.BASEITEMKIND_VIDEO}).
 		Fields(itemFields).
 		Limit(100).
 		SortBy([]api.ItemSortBy{api.ITEMSORTBY_DATE_CREATED}).
 		SortOrder([]api.SortOrder{api.SORTORDER_DESCENDING}).
 		Execute()
-	if err != nil {
-		return nil, err
-	}
-	if res.Items == nil {
-		return []Item{}, nil
-	}
-	return res.Items, nil
+	return itemQueryResult("recently_added", res, response, err)
 }
 
-func (c *Client) GetLibraries() ([]Item, error) {
-	res, _, err := c.api.UserViewsAPI.GetUserViews(context.Background()).
-		UserId(c.UserID).
+func (c *Client) GetLibraries(userID string) ([]Item, error) {
+	res, response, err := c.UserViewsAPI.GetUserViews(context.Background()).
+		UserId(userID).
 		Execute()
-	if err != nil {
-		return nil, err
-	}
-	if res.Items == nil {
-		return []Item{}, nil
-	}
-	return res.Items, nil
+	return itemQueryResult("libraries", res, response, err)
 }
 
-func (c *Client) GetSeasons(seriesId string) ([]Item, error) {
-	res, _, err := c.api.TvShowsAPI.GetSeasons(context.Background(), seriesId).
-		UserId(c.UserID).
+func (c *Client) GetSeasons(seriesID, userID string) ([]Item, error) {
+	res, response, err := c.TvShowsAPI.GetSeasons(context.Background(), seriesID).
+		UserId(userID).
 		Fields(itemFields).
 		Execute()
-	if err != nil {
-		return nil, err
-	}
-	if res.Items == nil {
-		return []Item{}, nil
-	}
-	return res.Items, nil
+	return itemQueryResult("seasons", res, response, err)
 }
 
-func (c *Client) GetEpisodes(seriesId, seasonId string) ([]Item, error) {
-	req := c.api.TvShowsAPI.GetEpisodes(context.Background(), seriesId).
+func (c *Client) GetEpisodes(seriesID, seasonID string) ([]Item, error) {
+	req := c.TvShowsAPI.GetEpisodes(context.Background(), seriesID).
 		Fields(itemFields)
-	if seasonId != "" {
-		req = req.SeasonId(seasonId)
+	if seasonID != "" {
+		req = req.SeasonId(seasonID)
 	}
-	res, _, err := req.Execute()
-	if err != nil {
-		return nil, err
-	}
-	if res.Items == nil {
-		return []Item{}, nil
-	}
-	return res.Items, nil
+	res, response, err := req.Execute()
+	return itemQueryResult("episodes", res, response, err)
 }
 
-func (c *Client) GetItemsByParent(parentId string) ([]Item, error) {
-	res, _, err := c.api.ItemsAPI.GetItems(context.Background()).
-		ParentId(parentId).
+func (c *Client) GetItemsByParent(parentID string) ([]Item, error) {
+	res, response, err := c.ItemsAPI.GetItems(context.Background()).
+		ParentId(parentID).
 		Fields(itemFields).
 		Execute()
-	if err != nil {
-		return nil, err
-	}
-	if res.Items == nil {
-		return []Item{}, nil
-	}
-	return res.Items, nil
+	return itemQueryResult("items_by_parent", res, response, err)
 }
 
 func (c *Client) Search(query string, includeTypes []api.BaseItemKind, filters []api.ItemFilter) ([]Item, error) {
 	if len(includeTypes) == 0 {
-		includeTypes = []api.BaseItemKind{api.BASEITEMKIND_MOVIE, api.BASEITEMKIND_SERIES, api.BASEITEMKIND_EPISODE}
+		includeTypes = []api.BaseItemKind{api.BASEITEMKIND_MOVIE, api.BASEITEMKIND_SERIES, api.BASEITEMKIND_EPISODE, api.BASEITEMKIND_VIDEO}
 	}
-	req := c.api.ItemsAPI.GetItems(context.Background()).
+	req := c.ItemsAPI.GetItems(context.Background()).
 		Recursive(true).
 		IncludeItemTypes(includeTypes).
 		Fields(itemFields).
@@ -131,18 +116,12 @@ func (c *Client) Search(query string, includeTypes []api.BaseItemKind, filters [
 	if len(filters) > 0 {
 		req = req.Filters(filters)
 	}
-	res, _, err := req.Execute()
-	if err != nil {
-		return nil, err
-	}
-	if res.Items == nil {
-		return []Item{}, nil
-	}
-	return res.Items, nil
+	res, response, err := req.Execute()
+	return itemQueryResult("search", res, response, err)
 }
 
 func (c *Client) ReportPlaybackStart(item Item, ticks int64) error {
-	_, err := c.api.PlaystateAPI.ReportPlaybackStart(context.Background()).PlaybackStartInfo(api.PlaybackStartInfo{
+	_, err := c.PlaystateAPI.ReportPlaybackStart(context.Background()).PlaybackStartInfo(api.PlaybackStartInfo{
 		ItemId:        item.Id,
 		PositionTicks: *api.NewNullableInt64(&ticks),
 	}).Execute()
@@ -150,7 +129,7 @@ func (c *Client) ReportPlaybackStart(item Item, ticks int64) error {
 }
 
 func (c *Client) ReportPlaybackStopped(item Item, ticks int64) error {
-	_, err := c.api.PlaystateAPI.ReportPlaybackStopped(context.Background()).PlaybackStopInfo(api.PlaybackStopInfo{
+	_, err := c.PlaystateAPI.ReportPlaybackStopped(context.Background()).PlaybackStopInfo(api.PlaybackStopInfo{
 		ItemId:        item.Id,
 		PositionTicks: *api.NewNullableInt64(&ticks),
 	}).Execute()
@@ -158,7 +137,7 @@ func (c *Client) ReportPlaybackStopped(item Item, ticks int64) error {
 }
 
 func (c *Client) ReportPlaybackProgress(item Item, ticks int64) error {
-	_, err := c.api.PlaystateAPI.ReportPlaybackProgress(context.Background()).PlaybackProgressInfo(api.PlaybackProgressInfo{
+	_, err := c.PlaystateAPI.ReportPlaybackProgress(context.Background()).PlaybackProgressInfo(api.PlaybackProgressInfo{
 		ItemId:        item.Id,
 		PositionTicks: *api.NewNullableInt64(&ticks),
 	}).Execute()
@@ -178,7 +157,7 @@ func (c *Client) GetMediaSegments(item Item, types []string) (map[int64]int64, e
 	for i, t := range types {
 		mediaSegmentTypes[i] = api.MediaSegmentType(t)
 	}
-	res, _, err := c.api.MediaSegmentsAPI.GetItemSegments(context.Background(), item.GetId()).IncludeSegmentTypes(mediaSegmentTypes).Execute()
+	res, _, err := c.MediaSegmentsAPI.GetItemSegments(context.Background(), item.GetId()).IncludeSegmentTypes(mediaSegmentTypes).Execute()
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +170,7 @@ func (c *Client) GetMediaSegments(item Item, types []string) (map[int64]int64, e
 
 // GetAllMediaSegments returns a map of start ticks to end ticks of all media segments for the given item.
 func (c *Client) GetAllMediaSegments(item Item) (map[int64]int64, error) {
-	res, _, err := c.api.MediaSegmentsAPI.GetItemSegments(context.Background(), item.GetId()).Execute()
+	res, _, err := c.MediaSegmentsAPI.GetItemSegments(context.Background(), item.GetId()).Execute()
 	if err != nil {
 		return nil, err
 	}
@@ -203,11 +182,11 @@ func (c *Client) GetAllMediaSegments(item Item) (map[int64]int64, error) {
 }
 
 func (c *Client) MarkAsWatched(item Item) error {
-	_, _, err := c.api.PlaystateAPI.MarkPlayedItem(context.Background(), item.GetId()).Execute()
+	_, _, err := c.PlaystateAPI.MarkPlayedItem(context.Background(), item.GetId()).Execute()
 	return err
 }
 
 func (c *Client) MarkAsUnwatched(item Item) error {
-	_, _, err := c.api.PlaystateAPI.MarkUnplayedItem(context.Background(), item.GetId()).Execute()
+	_, _, err := c.PlaystateAPI.MarkUnplayedItem(context.Background(), item.GetId()).Execute()
 	return err
 }

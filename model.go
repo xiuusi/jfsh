@@ -103,7 +103,7 @@ type model struct {
 	width  int
 	height int
 
-	client *jellyfin.Client
+	session *config.Session
 
 	currentTab   tab
 	searchInput  textinput.Model
@@ -146,7 +146,7 @@ type model struct {
 	fetchSeq int
 }
 
-func initialModel(client *jellyfin.Client) model {
+func initialModel(session *config.Session) model {
 	searchInput := textinput.New()
 	searchInput.Prompt = "Search: "
 	searchInput.Width = 40
@@ -176,7 +176,7 @@ func initialModel(client *jellyfin.Client) model {
 	m := model{
 		keyMap:         defaultKeyMap(),
 		help:           help.New(),
-		client:         client,
+		session:        session,
 		searchInput:    searchInput,
 		filterInput:    filterInput,
 		settingsInputs: settingsInputs,

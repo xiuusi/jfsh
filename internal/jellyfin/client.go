@@ -15,23 +15,30 @@ import (
 // forever (the generated client has no timeout by default).
 const httpTimeout = 30 * time.Second
 
-type Client struct {
-	api    *api.APIClient
-	Host   string
-	UserID string
-	Token  string
-}
+// Client is the generated Jellyfin API client under the application's package name.
+type Client api.APIClient
 
-// get token and user id
-func authorize(host, username, password, device, deviceID, version string) (token, userID string, err error) {
-	authHeader := fmt.Sprintf("MediaBrowser Client=\"jfsh\", Device=%q, DeviceId=%q, Version=%q", device, deviceID, version)
+func newClient(host, authHeader string) (*Client, error) {
+	host, err := NormalizeHost(host)
+	if err != nil {
+		return nil, err
+	}
 	config := &api.Configuration{
 		Servers:       api.ServerConfigurations{{URL: host}},
 		DefaultHeader: map[string]string{"Authorization": authHeader},
 		HTTPClient:    &http.Client{Timeout: httpTimeout},
 	}
-	cl := api.NewAPIClient(config)
-	res, _, err := cl.UserAPI.AuthenticateUserByName(context.Background()).AuthenticateUserByName(api.AuthenticateUserByName{
+	return (*Client)(api.NewAPIClient(config)), nil
+}
+
+// Authenticate exchanges Jellyfin user credentials for an access token and user ID.
+func Authenticate(host, username, password, device, deviceID, version string) (token, userID string, err error) {
+	authHeader := fmt.Sprintf("MediaBrowser Client=\"jfsh\", Device=%q, DeviceId=%q, Version=%q", device, deviceID, version)
+	client, err := newClient(host, authHeader)
+	if err != nil {
+		return "", "", err
+	}
+	res, _, err := client.UserAPI.AuthenticateUserByName(context.Background()).AuthenticateUserByName(api.AuthenticateUserByName{
 		Username: *api.NewNullableString(&username),
 		Pw:       *api.NewNullableString(&password),
 	}).Execute()
@@ -53,53 +60,22 @@ func authorize(host, username, password, device, deviceID, version string) (toke
 	return
 }
 
-func buildAPIClient(host, device, deviceID, version, token string) *api.APIClient {
+// NewClient creates an authenticated Jellyfin API client.
+func NewClient(host, device, deviceID, version, token string) (*Client, error) {
 	authHeader := fmt.Sprintf("MediaBrowser Client=\"jfsh\", Device=%q, DeviceId=%q, Version=%q, Token=%q", device, deviceID, version, token)
-	config := &api.Configuration{
-		Servers:       api.ServerConfigurations{{URL: host}},
-		DefaultHeader: map[string]string{"Authorization": authHeader},
-		HTTPClient:    &http.Client{Timeout: httpTimeout},
-	}
-	return api.NewAPIClient(config)
+	return newClient(host, authHeader)
 }
 
-func (c *Client) validateToken() bool {
-	_, _, err := c.api.UserAPI.GetUserById(context.Background(), c.UserID).Execute()
+// ValidateToken reports whether the saved token is still accepted by the
+// server for the given user.
+func (c *Client) ValidateToken(userID string) bool {
+	if userID == "" {
+		return false
+	}
+	_, _, err := c.UserAPI.GetUserById(context.Background(), userID).Execute()
 	if err != nil {
 		slog.Warn("saved token is invalid or expired", "err", err)
 		return false
 	}
 	return true
-}
-
-func NewClient(host, username, password, device, deviceID, version, token, userID string) (*Client, error) {
-	host, err := normalizeHost(host)
-	if err != nil {
-		return nil, err
-	}
-	if token == "" || userID == "" {
-		newToken, newUserID, err := authorize(host, username, password, device, deviceID, version)
-		if err != nil {
-			return nil, err
-		}
-		token = newToken
-		userID = newUserID
-	}
-
-	apiClient := buildAPIClient(host, device, deviceID, version, token)
-	client := &Client{api: apiClient, Host: host, UserID: userID, Token: token}
-
-	if !client.validateToken() {
-		slog.Info("re-authenticating due to invalid token")
-		newToken, newUserID, err := authorize(host, username, password, device, deviceID, version)
-		if err != nil {
-			return nil, err
-		}
-		token = newToken
-		userID = newUserID
-		apiClient = buildAPIClient(host, device, deviceID, version, token)
-		client = &Client{api: apiClient, Host: host, UserID: userID, Token: token}
-	}
-
-	return client, nil
 }

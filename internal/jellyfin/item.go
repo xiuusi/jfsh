@@ -94,7 +94,7 @@ func GetResumePosition(item Item) (ticks int64) {
 // included as a query parameter because mpv can't send an Authorization header
 // (the same approach is used for external subtitle URLs).
 func GetStreamingURL(host, token string, item Item) (string, error) {
-	host, err := normalizeHost(host)
+	host, err := NormalizeHost(host)
 	if err != nil {
 		return "", err
 	}

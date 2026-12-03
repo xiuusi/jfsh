@@ -74,6 +74,7 @@ func (m model) settingsView() string {
 		sections = append(sections, settingsErrStyle.Render("Error: "+m.settingsErr.Error()))
 	}
 
+	sections = append(sections, settingsHintStyle.Render("Password is only used to authenticate and is never saved; leave it blank to keep the current session."))
 	sections = append(sections, settingsHintStyle.Render("Enter: apply · Esc: cancel · Tab/Shift+Tab: next/prev field"))
 
 	content := lipgloss.JoinVertical(lipgloss.Left, sections...)

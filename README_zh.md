@@ -53,6 +53,15 @@ go build -o jfsh .
 mv jfsh ~/.local/bin/
 ```
 
+也可以通过 Nix 直接运行或安装：
+
+```sh
+nix run github:xiuusi/jfsh
+nix profile install github:xiuusi/jfsh
+```
+
+如果 PATH 中已有 mpv，Nix 包会优先使用它，否则使用打包的 mpv。
+
 ## 使用方法
 
 1. **启动 jfsh**
@@ -68,6 +77,9 @@ mv jfsh ~/.local/bin/
    - **Host**：Jellyfin 服务器地址，如 `http://localhost:8096`
    - **Username**：用户名
    - **Password**：密码
+
+   密码只用于换取访问令牌，不会写入磁盘。令牌和设备 ID 保存在
+   `$XDG_STATE_HOME/jfsh/state.yaml`。
 
 3. **播放媒体**
 
@@ -96,7 +108,8 @@ mv jfsh ~/.local/bin/
 
 7. **编辑设置**
 
-   - 按 **`c`** 打开设置界面，编辑服务器地址、用户名、密码、设备名和跳过片段类型。修改会保存到配置文件。按 **Esc** 取消且不保存。
+    - 按 **`c`** 打开设置界面，编辑服务器地址、用户名、密码、设备名和跳过片段类型。修改会保存到配置文件。按 **Esc** 取消且不保存。
+    - 密码框仅在需要重新认证时使用，密码不会被保存；留空表示沿用当前会话。修改服务器地址或用户名时必须输入密码。
 
 ## 键盘快捷键
 
@@ -130,8 +143,8 @@ mv jfsh ~/.local/bin/
 ```yaml
 host: http://localhost:8096
 username: me
-password: hunter2
 device: mycomputer # 上报给 Jellyfin 的设备名称（默认：主机名）
+password_file: /run/secrets/jfsh-password # 可选的运行时密码文件
 skip_watched_reporting: true # 已看完的电影/单集重播时不上报播放记录（默认：true）
 skip_segments: # 自动跳过的片段类型（默认：[]）
   - Recap
@@ -140,7 +153,13 @@ skip_segments: # 自动跳过的片段类型（默认：[]）
   - Outro
 ```
 
+当没有可复用的令牌且未配置 `password_file` 时，jfsh 会提示输入密码。密码永远不会被保存；认证令牌和生成的设备 ID 保存在 `$XDG_STATE_HOME/jfsh/state.yaml`。
+
 以上所有配置项都可以在 TUI 内按 `c` 打开设置界面直接编辑。
+
+### 迁移旧配置
+
+旧版本配置中的 `password`、`token`、`user_id`、`device_id`、`client_version` 会自动迁移：令牌、用户 ID 和设备 ID 移入状态文件，配置文件会被重写并删除这些键；明文密码会被直接丢弃，不会迁移。如果保存的令牌已失效，jfsh 会再次询问密码。原有的 `host`、`username`、`device`、`skip_segments` 配置继续有效。
 
 ### 重播已看完的条目
 

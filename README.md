@@ -10,6 +10,8 @@
 > - **Sorting**: Cycle sort order between default, name, date, and rating with `s`. (Implemented by deepseek-v4-pro)
 > - **Search filters**: Filter search results by media type and watched status with `t`. (Implemented by deepseek-v4-pro)
 > - **TUI settings**: Edit host, credentials, device, and skip segments from within the app with `c`. (Implemented by deepseek-v4-pro)
+> - **Watched replay protection**: Replaying an already watched movie/episode no longer changes its watched status, play count, or resume position by default.
+> - **Authenticated streams**: Stream and subtitle URLs include the API token, so servers that require authentication work with mpv.
 
 [中文说明](README_zh.md)
 
@@ -39,17 +41,49 @@ Inspired by [jftui](https://github.com/Aanok/jftui).
 
 - A running [Jellyfin](https://jellyfin.org) instance.
 - [mpv](https://mpv.io) available in PATH.
-- [Go](https://go.dev) 1.23 or later.
+- [Go](https://go.dev) 1.23 or later (only when building from source).
+
+#### Install from AUR
+
+On Arch Linux, jfsh can be installed from the [AUR](https://aur.archlinux.org/packages/jfsh)
+
+```sh
+yay -S jfsh
+```
+
+#### Install with Nix
+
+Run jfsh directly from GitHub:
+
+```sh
+nix run github:xiuusi/jfsh
+```
+
+Or install it into your user profile:
+
+```sh
+nix profile install github:xiuusi/jfsh
+```
+
+The Nix package uses an existing `mpv` from `PATH` when available and provides
+the packaged `mpv` as a fallback.
+
+#### Download a release
+
+Download the latest pre-built binary for your platform from the [releases page](https://github.com/hacel/jfsh/releases/latest).
+
+#### Install via go
+
+```sh
+go install github.com/xiuusi/jfsh@latest
+```
+
+#### Build from source
 
 ```sh
 git clone https://github.com/xiuusi/jfsh.git
 cd jfsh
 go build -o jfsh .
-```
-
-Move the built binary to a directory in your PATH, e.g.:
-
-```sh
 mv jfsh ~/.local/bin/
 ```
 
@@ -68,6 +102,9 @@ mv jfsh ~/.local/bin/
    - **Host**: e.g., `http://localhost:8096`
    - **Username**
    - **Password**
+
+   The password is only used to obtain an access token and is never written to
+   disk. The token and device ID are stored in `$XDG_STATE_HOME/jfsh/state.yaml`.
 
 3. **Play Media**
 
@@ -97,8 +134,11 @@ mv jfsh ~/.local/bin/
 7. **Edit settings**
 
    - Press **`c`** to open the settings screen and edit host, username,
-     password, device, and skip segments. Changes are saved to the
-     configuration file. Press **Esc** to cancel without saving.
+     password, device, and skip segments. Press **Esc** to cancel without
+     saving.
+   - The password field is only used when jfsh needs to authenticate again. It
+     is never saved; leave it blank to keep the current session. Changing the
+     host or username requires the password.
 
 ## Keyboard shortcuts
 
@@ -132,8 +172,8 @@ By default, the configuration file is stored in `$XDG_CONFIG_HOME/jfsh/jfsh.yaml
 ```yaml
 host: http://localhost:8096
 username: me
-password: hunter2
 device: mycomputer # Device name to report to jellyfin (default: hostname)
+password_file: /run/secrets/jfsh-password # Optional runtime secret file
 skip_watched_reporting: true # Don't report playback records when replaying watched movies/episodes (default: true)
 skip_segments: # Segments to automatically skip (default: [])
   - Recap
@@ -142,8 +182,65 @@ skip_segments: # Segments to automatically skip (default: [])
   - Outro
 ```
 
+When no reusable token or `password_file` is available, jfsh prompts for the
+password. Passwords are never stored by jfsh. Authentication tokens and the
+generated device ID are stored in `$XDG_STATE_HOME/jfsh/state.yaml`.
+
 All of these values can also be edited from within the TUI by pressing `c`
 to open the settings screen.
+
+### Home Manager
+
+The flake exports `homeManagerModules.default`. Import it into a standalone
+Home Manager configuration or under `home-manager.users.<name>` in NixOS:
+
+```nix
+{
+  imports = [ inputs.jfsh.homeManagerModules.default ];
+
+  programs.jfsh = {
+    enable = true;
+
+    settings = {
+      host = "https://jellyfin.example.com";
+      username = "me";
+      device = "mycomputer";
+      skipSegments = [
+        "Recap"
+        "Intro"
+        "Outro"
+      ];
+    };
+
+    passwordFile = "/run/secrets/jfsh-password";
+  };
+}
+```
+
+Add jfsh to the consuming flake and share its existing inputs:
+
+```nix
+inputs.jfsh = {
+  url = "github:xiuusi/jfsh";
+  inputs.nixpkgs.follows = "nixpkgs";
+  inputs.home-manager.follows = "home-manager";
+};
+```
+
+`passwordFile` must be an absolute runtime path. It is a string rather than a
+Nix path so the password is not copied into the Nix store. The file can be
+provided by a secret manager such as sops-nix or agenix. Omit it to enter the
+password interactively on first authentication.
+
+### Migrating existing configuration
+
+The legacy `password`, `token`, `user_id`, `device_id`, and `client_version`
+configuration keys are migrated automatically: the token, user ID, and device
+ID move to `$XDG_STATE_HOME/jfsh/state.yaml`, while the settings file is
+rewritten without those keys. The legacy plaintext password is dropped and is
+never migrated; if the saved token has expired you will be asked for the
+password again. Existing `host`, `username`, `device`, and `skip_segments`
+settings continue to work.
 
 ### Replaying watched items
 
